@@ -9,6 +9,14 @@ Built with a **hybrid architecture**:
 
 ---
 
+## Live Usage Demo (All 7 Stages on Apple Silicon Metal MPS)
+
+![LLM Training Handbook Live Demo](assets/demo.gif)
+
+> Full HD recording: [`assets/demo.mp4`](assets/demo.mp4) | All-in-one starter notebook: [`notebooks/00_complete_lifecycle_quickstart.ipynb`](notebooks/00_complete_lifecycle_quickstart.ipynb)
+
+---
+
 ## Architecture & Lifecycle Overview
 
 ```mermaid
