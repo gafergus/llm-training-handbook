@@ -73,7 +73,39 @@ Under a fixed FLOP budget $C \approx 6ND$, minimizing $L(N, D)$ yields the **Chi
 
 ---
 
-## 4. Running Stage 1
+## 4. Worked Input → Output Example
+
+### Input (Raw Corpus Documents → Packed Token Block)
+Suppose two short documents from `TinyStories` are tokenized and packed with `<|endoftext|>` (token ID `50256`):
+
+```text
+Doc 1: "Once upon a time, a tiny fox found a key."
+Doc 2: "The sun rose over the quiet hill."
+
+Packed sequence (length T + 1):
+[Once, upon, a, time, ,, a, tiny, fox, found, a, key, ., <|endoftext|>, The, sun, rose, ...]
+```
+
+At training time, inputs $\mathbf{x}$ and targets $\mathbf{y}$ are shifted by exactly one token:
+
+| Step $t$ | Input Token $x_t$ | Target Token $y_t = x_{t+1}$ | Model Prob $p_\theta(y_t \mid x_{\le t})$ | Token Loss $-\log p_\theta$ |
+| :---: | :--- | :--- | :---: | :---: |
+| 1 | `Once` | `upon` | `0.82` | `0.198` |
+| 2 | `upon` | `a` | `0.94` | `0.062` |
+| 3 | `a` | `time` | `0.71` | `0.342` |
+| 4 | `time` | `,` | `0.65` | `0.431` |
+| ... | `key` | `.` | `0.88` | `0.128` |
+| 12 | `.` | `<|endoftext|>` | `0.55` | `0.598` |
+
+### Output (Loss, Perplexity & Base-Model Generation)
+- **Batch Mean Cross-Entropy:** $\mathcal{L}_{\mathrm{PT}} \approx 0.293$ nats/token → **Perplexity** $\mathrm{PPL} = e^{0.293} \approx 1.34$.
+- **Inference Input Prompt:** `"Once upon a time, a tiny fox"`
+- **Inference Output (Base Model Completion):** `"Once upon a time, a tiny fox lived near a blue river and liked to chase butterflies."`
+- **Notice:** If you prompt this base model with a question (`"What is the capital of France?"`), it may continue with `"What is the capital of Spain?"`—because pre-training learns document continuation, not assistant dialogue (which SFT fixes in Chapter 2).
+
+---
+
+## 5. Running Stage 1
 
 ```bash
 python scripts/01_pretrain.py \

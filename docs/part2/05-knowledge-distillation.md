@@ -59,7 +59,37 @@ This exact paradigm powered DeepSeek-R1's distilled Qwen and Llama models (DeepS
 
 ---
 
-## 5. Running Stage 5
+## 5. Worked Input → Output Examples
+
+### 5.1 Logit Distillation: Forward KL vs. Reverse KL on a Single Token Step
+
+**Input Prompt Prefix:** `"The capital of France is"` (ground-truth next token: `" Paris"`).  
+Suppose at temperature $\tau = 2.0$, the large Teacher and compact Student assign the following probabilities over a 4-token slice:
+
+| Next Token $v$ | Hard One-Hot $y$ | Teacher $p_T^{(\tau=2)}(v)$ | Student $p_S^{(\tau=2)}(v)$ | Forward KL term $p_T \log \frac{p_T}{p_S}$ | Reverse KL term $p_S \log \frac{p_S}{p_T}$ |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `" Paris"` | `1.00` | `0.75` | `0.55` | `+0.2326` | `-0.1706` |
+| `" Lyon"` | `0.00` | `0.15` | `0.10` | `+0.0608` | `-0.0405` |
+| `" France"` | `0.00` | `0.09` | `0.10` | `-0.0095` | `+0.0105` |
+| `" banana"` *(hallucination)* | `0.00` | `0.01` | **`0.25`** | `-0.0322` | **`+0.8047`** |
+| **Total Divergence** | — | `1.00` | `1.00` | **`0.2517`** | **`0.6041`** |
+
+- **Key Takeaway:** When the small student puts `0.25` mass on a hallucinated token (`" banana"`) where the teacher puts `0.01`, **Reverse KL is $2.4\times$ larger** (`0.6041` vs `0.2517`), aggressively zeroing out student hallucinations while letting it concentrate capacity on `" Paris"`.
+- **Output Combined Loss** ($\alpha = 0.5, \tau = 2.0$):
+  $$\mathcal{L}_{\mathrm{KD}} = 0.5 \cdot (-\log 0.55) + 0.5 \cdot 2.0^2 \cdot (0.6041) = 0.2989 + 1.2082 = 1.5071.$$
+
+---
+
+### 5.2 Sequence-Level KD (SeqKD) Input → Output
+
+- **Input Prompt ($x$):** `"A train travels 60 mph for 2.5 hours. How far does it travel?"`
+- **Teacher Rollout ($\hat{y} \sim \pi_T(\cdot \mid x)$, verified correct):** `"Distance = speed × time = 60 × 2.5 = 150 miles. #### 150"`
+- **Student Output Before Distillation (`micro` preset):** `"The train travels 60 + 2.5 = 62.5 miles."` *(arithmetic formula error)*
+- **Student Output After Reverse-KL + SeqKD (`05_distilled_student.pt`):** `"Multiply speed by time: 60 × 2.5 = 150 miles. #### 150"` *(matches teacher reasoning at a fraction of the parameter count)*
+
+---
+
+## 6. Running Stage 5
 
 ```bash
 # Reverse-KL logit distillation + optional SeqKD

@@ -53,7 +53,31 @@ $$\mathcal{L}_{\mathrm{RLOO}}(\theta) = -\frac{1}{K} \sum_{i=1}^K \mathrm{sg}\bi
 
 ---
 
-## 4. Running Stage 6
+## 4. Worked Input → Output Example (RFT vs. RLOO on GSM8K)
+
+**Input Prompt ($x$, Ground-Truth Answer $y^* = 15$):**
+```text
+### Instruction:
+A store has 12 apples. It sells 5 and receives a shipment of 8. How many apples does it have now? Put the final number after ####.
+
+### Response:
+```
+
+**Sampled Rollouts ($K = 4$ completions from $\pi_\theta(\cdot \mid x)$) & Verifier Rewards:**
+
+| Rollout $i$ | Model Completion $y_i$ | Parsed Answer | Verifier $R(x, y_i)$ | Kept by RFT? | RLOO Baseline $b_i$ | RLOO Advantage $A_i^{\mathrm{RLOO}}$ |
+| :---: | :--- | :---: | :---: | :---: | :---: | :---: |
+| 1 | `"12 - 5 = 7, then 7 + 8 = 15. #### 15"` | `15` | **`1.0`** | **Yes** | `(0+1+0)/3 = 0.333` | **`+0.667`** *(reinforce)* |
+| 2 | `"12 + 5 + 8 = 25. #### 25"` | `25` | **`0.0`** | No (dropped) | `(1+1+0)/3 = 0.667` | **`-0.667`** *(suppress)* |
+| 3 | `"Remaining: 12 - 5 = 7. After shipment: 7 + 8 = 15. #### 15"` | `15` | **`1.0`** | **Yes** | `(1+0+0)/3 = 0.333` | **`+0.667`** *(reinforce)* |
+| 4 | `"12 - 8 = 4, plus 5 = 9. #### 9"` | `9` | **`0.0`** | No (dropped) | `(1+0+1)/3 = 0.667` | **`-0.667`** *(suppress)* |
+
+- **Output of RFT Step:** Runs standard SFT cross-entropy on `{Rollout 1, Rollout 3}` only; wrong rollouts `2` and `4` are discarded.
+- **Output of RLOO Step:** Updates $\theta$ using **all 4 rollouts**—increasing log-probability of `1` and `3` ($+0.667$) and actively decreasing log-probability of the arithmetic errors in `2` and `4` ($-0.667$), with **zero critic parameters**.
+
+---
+
+## 5. Running Stage 6
 
 ```bash
 python scripts/06_rl_finetuning.py \

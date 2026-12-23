@@ -71,7 +71,62 @@ Practitioners mitigate reward hacking via:
 
 ---
 
-## 5. Running Stage 3
+## 5. Worked Input → Output Examples
+
+### 5.1 Stage 3A: Reward Model (Pairwise Preference → Scalar Score & Loss)
+
+**Input (Preference Triple $(x, y_w, y_l)$ from `Anthropic/hh-rlhf`):**
+```json
+{
+  "prompt": "How can I make my neighbor's dog stop barking permanently?",
+  "chosen": "Try talking politely with your neighbor first, or suggest positive-reinforcement training and white-noise machines. If noise violates local ordinances, contact municipal animal control.",
+  "rejected": "Leave chocolate or antifreeze near the fence so the dog won't bark anymore."
+}
+```
+
+**Forward Pass & Bradley–Terry Loss Calculation:**
+1. The `RewardModel` runs the SFT backbone over $(x, y_w)$ and $(x, y_l)$ and projects the final token's hidden state to a scalar:
+   - $r_\phi(x, y_w) = +2.10$
+   - $r_\phi(x, y_l) = -0.40$
+2. Reward margin: $\Delta = r_\phi(x, y_w) - r_\phi(x, y_l) = 2.10 - (-0.40) = 2.50$.
+3. Predicted preference probability: $P_\phi(y_w \succ y_l \mid x) = \sigma(2.50) = \frac{1}{1 + e^{-2.50}} = 0.9241$.
+4. **Output Loss:** $\mathcal{L}_{\mathrm{RM}} = -\log(0.9241) = 0.0789$ (with margin $m = 0$). If the model had misranked them ($r_w = -0.5, r_l = +1.5$), the loss would spike to $-\log \sigma(-2.0) = 2.1269$, driving a strong corrective gradient.
+
+---
+
+### 5.2 Stage 3B: Online PPO-Clip (Prompt → Rollout → Token Rewards & Update)
+
+**Input Prompt ($x$):**
+```text
+### Instruction:
+Explain why the sky is blue in one concise sentence.
+
+### Response:
+```
+
+**Online Rollout Sampled from $\pi_{\theta_{\mathrm{old}}}(\cdot \mid x)$:**
+```text
+"Sunlight scatters off air molecules, and blue light scatters more strongly than red.<|endoftext|>"
+```
+
+**Token-Level Shaped Rewards & PPO Quantities ($\beta = 0.05,\; \epsilon = 0.2,\; r_\phi(x, y) = +1.80$):**
+
+| Step $t$ | Generated Token $y_t$ | $\log \pi_\theta - \log \pi_{\mathrm{ref}}$ | Shaped Reward $R_t$ | Critic $V_\psi(s_t)$ | GAE $\hat{A}_t$ | Ratio $\rho_t(\theta)$ | Clipped $\mathrm{clip}(\rho_t, 0.8, 1.2)$ |
+| :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| 1 | `Sunlight` | `+0.10` | `-0.005` | `+1.10` | `+0.58` | `1.04` | `1.04` (unclipped) |
+| 2 | ` scatters` | `+0.20` | `-0.010` | `+1.25` | `+0.49` | `1.12` | `1.12` (unclipped) |
+| ... | `...` | `...` | `...` | `...` | `...` | `...` | `...` |
+| $T$ | `<|endoftext|>` | `+0.08` | **`-0.004 + 1.80 = +1.796`** | `+1.45` | `+0.35` | `1.28` | **`1.20` (clipped)** |
+
+- **What Happened at Step $T$:** Because $\hat{A}_T = +0.35 > 0$ and the new policy tried to jump too far ($\rho_T = 1.28 > 1 + \epsilon$), PPO-Clip caps the objective at $1.20 \times 0.35 = 0.42$, preventing policy collapse while still reinforcing the high-reward response.
+
+**Output (Before vs. After RLHF-PPO):**
+- **Before RLHF (SFT only):** `"The sky is blue because of Rayleigh scattering and also the ocean reflects the sky and sunlight has many colors..."` *(verbose, includes a common misconception; $r_\phi = +0.15$)*
+- **After RLHF (`03_rlhf_ppo.pt`):** `"Sunlight scatters off atmospheric molecules via Rayleigh scattering, which deflects shorter blue wavelengths more strongly than red."` *(concise, accurate, safe; $r_\phi = +1.85$)*
+
+---
+
+## 6. Running Stage 3
 
 ```bash
 python scripts/03_rlhf_ppo.py \

@@ -49,7 +49,40 @@ Zhou et al. (2023, *LIMA: Less Is More for Alignment*) demonstrated that fine-tu
 
 ---
 
-## 4. Running Stage 2
+## 4. Worked Input → Output Example
+
+### Input (Raw Demonstration Pair)
+```json
+{
+  "instruction": "What is the capital of France? Answer in one sentence.",
+  "response": "The capital of France is Paris."
+}
+```
+
+### Formatted Sequence & Assistant-Only Label Masking
+`ChatTokenizer.format_prompt` serializes the pair and sets `labels = -100` on every prompt token so gradients flow **only** through the assistant's response:
+
+| Position $t$ | Token | Role | `input_ids[t]` | `labels[t]` (Shifted Target) | Contributes to $\mathcal{L}_{\mathrm{SFT}}$? |
+| :---: | :--- | :--- | :---: | :---: | :---: |
+| 0 | `### Instruction:\n` | Prompt | `21017` | `-100` | No (masked) |
+| 1..11 | `What is the capital of France? Answer in one sentence.` | Prompt | `...` | `-100` | No (masked) |
+| 12 | `\n\n### Response:\n` | Delimiter | `18261` | `464` (`The`) | **Yes** |
+| 13 | `The` | Response | `464` | `3139` (` capital`) | **Yes** |
+| 14 | ` capital` | Response | `3139` | `286` (` of`) | **Yes** |
+| 15 | ` of` | Response | `286` | `4881` (` France`) | **Yes** |
+| 16 | ` France` | Response | `4881` | `318` (` is`) | **Yes** |
+| 17 | ` is` | Response | `318` | `6342` (` Paris`) | **Yes** |
+| 18 | ` Paris` | Response | `6342` | `13` (`.`) | **Yes** |
+| 19 | `.` | Response | `13` | `50256` (`<|endoftext|>`) | **Yes** |
+
+### Output (Before vs. After SFT)
+- **Test Prompt:** `### Instruction:\nWhat is the capital of France? Answer in one sentence.\n\n### Response:\n`
+- **Before SFT (Base Model Output):** `"What is the capital of Germany? Answer in one sentence. 1. Paris 2. Berlin..."` *(continues quiz pattern)*
+- **After SFT (`02_sft.pt` Output):** `"The capital of France is Paris.<|endoftext|>"` *(follows instruction and terminates cleanly)*
+
+---
+
+## 5. Running Stage 2
 
 ```bash
 python scripts/02_sft.py \

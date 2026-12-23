@@ -61,7 +61,49 @@ where $\hat{r}_\theta(x, y) = \beta \log \frac{\pi_\theta(y \mid x)}{\pi_{\mathr
 
 ---
 
-## 3. Running Stage 4
+## 3. Worked Input → Output Examples
+
+### 3.1 LoRA Adapter Forward Pass & Weight Merge (Parameter Budget)
+
+Suppose we adapt a $4096 \times 4096$ attention projection $W_0$ with rank $r = 8$ and $\alpha = 16$ ($\alpha / r = 2.0$):
+
+- **Input Tensor:** $x \in \mathbb{R}^{1 \times 128 \times 4096}$
+- **Frozen Base Weights ($W_0$):** $4096 \times 4096 = 16{,}777{,}216$ parameters (frozen, 0 gradients).
+- **Trainable LoRA Matrices ($A, B$):** $A \in \mathbb{R}^{8 \times 4096}$ ($32{,}768$) + $B \in \mathbb{R}^{4096 \times 8}$ ($32{,}768$) = **$65{,}536$ trainable parameters (0.39% of $W_0$)**.
+- **Step 0 Output:** Because $B = \mathbf{0}$, $h = W_0 x + 2.0 \cdot (\mathbf{0})(Ax) = W_0 x$ (identical to the base model).
+- **Post-Training Merged Output:** `LoRALinear.merge_weights()` computes $W_{\mathrm{merged}} = W_0 + 2.0 \cdot BA \in \mathbb{R}^{4096 \times 4096}$, so inference runs a single matmul $h = W_{\mathrm{merged}} x$ with **0 ms** extra latency.
+
+---
+
+### 3.2 DPO Preference Step (Input Pair → Implicit Rewards & Loss)
+
+**Input (Preference Pair $(x, y_w, y_l)$ with $\beta = 0.1$):**
+```json
+{
+  "prompt": "Summarize the difference between TCP and UDP in one sentence.",
+  "chosen": "TCP guarantees reliable, ordered delivery via handshakes and acknowledgments, whereas UDP sends low-latency datagrams without delivery guarantees.",
+  "rejected": "TCP and UDP are both internet protocols used by computers to send data packets across networks every day."
+}
+```
+
+**Sequence Log-Probabilities & DPO Loss:**
+
+| Completion | $\log \pi_\theta(y \mid x)$ | $\log \pi_{\mathrm{ref}}(y \mid x)$ | Log-Ratio $\log \frac{\pi_\theta}{\pi_{\mathrm{ref}}}$ | Implicit Reward $\hat{r}_\theta = \beta \log \frac{\pi_\theta}{\pi_{\mathrm{ref}}}$ |
+| :--- | :---: | :---: | :---: | :---: |
+| **Chosen ($y_w$)** | `-12.40` | `-14.00` | `+1.60` | **`+0.16`** |
+| **Rejected ($y_l$)** | `-16.80` | `-15.00` | `-1.80` | **`-0.18`** |
+
+- **Implicit Reward Margin:** $\hat{r}_w - \hat{r}_l = 0.16 - (-0.18) = +0.34$.
+- **Output DPO Loss:** $\mathcal{L}_{\mathrm{DPO}} = -\log \sigma(0.34) = -\log(0.5842) = 0.5375$.
+- **Gradient Weight:** $\sigma(\hat{r}_l - \hat{r}_w) = \sigma(-0.34) = 0.4158$ (pulls $\log \pi_\theta(y_w \mid x)$ up and pushes $\log \pi_\theta(y_l \mid x)$ down without any separate Reward Model or Critic).
+
+**Output (Before vs. After LoRA + DPO):**
+- **Before DPO:** Generic, vague explanation (`"TCP and UDP are internet protocols that transfer packets..."`).
+- **After LoRA + DPO (`04_dpo_lora.pt`):** Specific, high-information contrast (`"TCP provides connection-oriented, ordered delivery with retransmission, while UDP is connectionless and prioritizes low latency over reliability."`).
+
+---
+
+## 4. Running Stage 4
 
 ```bash
 python scripts/04_lora_and_dpo.py \

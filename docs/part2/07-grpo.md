@@ -60,7 +60,41 @@ Recent follow-up work (Liu et al., 2025, *Dr. GRPO*; Yu et al., 2025, *DAPO*) no
 
 ---
 
-## 4. Running Stage 7
+## 4. Worked Input → Output Example (GRPO Group Update & $k_3$ KL)
+
+**Input Prompt ($q$, Ground-Truth Answer $y^* = 52$):**
+```text
+### Instruction:
+Compute (14 + 6) * 3 - 8 step by step. Put your final answer after ####.
+
+### Response:
+```
+
+**Group Rollouts ($G = 4$ sampled from $\pi_{\theta_{\mathrm{old}}}(\cdot \mid q)$) & Group-Relative Advantages:**  
+Verifier assigns `1.0` for correct answer + valid `####` format, `0.1` for wrong answer with valid format, and `0.0` for wrong answer + broken format.
+
+- Group Mean: $\mu = \frac{1.0 + 0.1 + 1.0 + 0.0}{4} = 0.525$
+- Group Std: $\sigma = \sqrt{\frac{0.475^2 + (-0.425)^2 + 0.475^2 + (-0.525)^2}{4}} = 0.4763$
+
+| Completion $i$ | Generated Reasoning Trace $o_i$ | Reward $r_i$ | Group Advantage $\hat{A}_i = \frac{r_i - \mu}{\sigma}$ | Update Direction |
+| :---: | :--- | :---: | :---: | :--- |
+| 1 | `"14 + 6 = 20. 20 * 3 = 60. 60 - 8 = 52. #### 52"` | `1.0` | **`+0.997`** | Strongly reinforce |
+| 2 | `"14 + 6 = 20. 20 * 3 = 60. 60 + 8 = 68. #### 68"` | `0.1` | **`-0.892`** | Suppress sign error |
+| 3 | `"First 14 + 6 = 20, times 3 is 60, minus 8 is 52. #### 52"` | `1.0` | **`+0.997`** | Strongly reinforce |
+| 4 | `"The answer is around 54"` *(missing `####`)* | `0.0` | **`-1.102`** | Strongly suppress |
+
+**Token-Level Clipping & Schulman $k_3$ KL Check (on a token where $\rho_{1,t} = 1.15$, $\frac{\pi_{\mathrm{ref}}}{\pi_\theta} = 0.80$, $\epsilon = 0.2$, $\beta = 0.04$):**
+1. **Clipped Surrogate:** $\min(1.15 \times 0.997,\; \mathrm{clip}(1.15, 0.8, 1.2) \times 0.997) = 1.1466$.
+2. **Schulman $k_3$ KL Penalty:** $\mathbb{D}_{\mathrm{KL}}^{k_3} = 0.80 - \ln(0.80) - 1 = 0.80 - (-0.2231) - 1 = \mathbf{+0.0231} \ge 0$.
+3. **Token Objective Contribution:** $1.1466 - 0.04 \times 0.0231 = +1.1457$.
+
+**Output (Before vs. After GRPO):**
+- **Before GRPO:** Frequently skips intermediate arithmetic steps or drops the `####` delimiter (`pass@1` lower, noisy formatting).
+- **After GRPO (`07_grpo.pt`):** Consistently emits structured step-by-step arithmetic terminating in `#### 52` while staying close to $\pi_{\mathrm{ref}}$ via non-negative $k_3$ KL regularization.
+
+---
+
+## 5. Running Stage 7
 
 ```bash
 python scripts/07_grpo.py \
