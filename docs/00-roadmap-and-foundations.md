@@ -26,6 +26,22 @@ flowchart LR
 
 ---
 
+## 0. Intuitive Story: One Book Through All 7 Stages
+
+To see **where the data comes from** and **how each stage actually helps**, follow a single source book—*The Trail Safety & Mountain Weather Handbook*—from raw text to a phone-ready reasoning assistant:
+
+| Stage | Where the Data Comes From | What a Raw Training Example Looks Like | How It Helps the Model |
+| :--- | :--- | :--- | :--- |
+| **1. Pre-training** | **The raw book itself** (plain chapters, manuals, Wikipedia, web text — no labels). | `"Chapter 4: Lightning strikes tall isolated trees first. When thunder follows lightning by 5 seconds, the storm is roughly 1 mile away. Temperature drops 3.5°F per 1,000 ft of elevation gain."` | Teaches **world facts & language patterns**. The model now knows the 5-second rule, *but* if you ask it a question it just keeps writing textbook prose instead of answering you. |
+| **2. SFT** | **One section of the book turned into Q&A pairs** by human writers. | **Prompt:** `"I counted 15 seconds between lightning and thunder. How far is the storm?"`<br>**Target:** `"Divide 15 by 5: the storm is ~3 miles away. Move to indoor shelter now."` | Teaches **instruction following** (via `-100` prompt masking). The model stops rambling like a textbook and directly answers the hiker using facts learned in Stage 1. |
+| **3. RLHF (RM + PPO)** | **Human annotators ranking pairs** of model answers (`Chosen > Rejected`). | **Chosen:** `"Move away from tall isolated trees and enter a sturdy building."`<br>**Rejected:** `"Stand under the tallest pine tree to stay dry from the rain."` | Teaches **safety, judgment, and tone**. Both answers are grammatical English, so SFT struggles; RLHF teaches *which* answer is safe and helpful. |
+| **4. LoRA & DPO** | **500 park-specific preference pairs** from a local ranger team (e.g., Yosemite bear-box rules). | **Prompt:** `"Where do I store food overnight?"`<br>**Chosen:** `"Use a certified metal bear locker."` vs. **Rejected:** `"Hang it in your tent."` | **Fast, cheap specialization.** LoRA trains only **0.39%** of weights (fits on 1 GPU) and DPO learns directly from pairs without training a separate Reward Model. |
+| **5. Distillation** | **The big 70B Teacher's soft logits & answers** on 10,000 trail questions. | Teacher assigns `0.75` to `"shelter"`, `0.01` to `"tree"`. Student puts `0.25` on `"tree"` → Reverse KL crushes that hallucination. | **Runs offline on a hiker's phone.** Compresses the 70B cloud Teacher into a fast 0.5B–1B Student without losing safety. |
+| **6. RFT & RLOO** | **Trail math problems with a Python verifier** (no human labeler needed). | `"Start at 4,200 ft (68°F), climb 2,000 ft. Temp drops 3.5°F per 1,000 ft. Summit temp?"` → Verifier checks `#### 61.0`. | **Learns from verifiable trial-and-error.** RFT trains on winning attempts; RLOO uses leave-one-out baselines to reinforce wins *and* suppress arithmetic mistakes. |
+| **7. GRPO** | **Hard multi-step navigation/weather problems** scored in groups of $G = 4$ rollouts. | Sample 4 full step-by-step traces (`o₁..o₄`), grade each with Python, rank them *against each other* inside the group. | **Frontier reasoning at half the memory.** Drops PPO's massive Critic network while keeping multi-epoch clipping and non-negative Schulman $k_3$ KL stability. |
+
+---
+
 ## 1. A Unified Distributional Perspective
 
 Let $\mathcal{V}$ denote a finite vocabulary of subword tokens (e.g., $|\mathcal{V}| = 50{,}257$ for GPT-2 BPE) and let $\pi_\theta(y \mid x)$ denote an autoregressive policy parameterized by a decoder-only Transformer with weights $\theta \in \mathbb{R}^N$:
