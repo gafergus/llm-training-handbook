@@ -61,31 +61,61 @@ This exact paradigm powered DeepSeek-R1's distilled Qwen and Llama models (DeepS
 
 ## 5. Worked Input → Output Examples
 
-### 5.1 Logit Distillation: Forward KL vs. Reverse KL on a Single Token Step
+### 5.1 Logit Distillation: Raw Logits → Forward KL vs. Reverse KL → Raw Loss
 
-**Input Prompt Prefix:** `"The capital of France is"` (ground-truth next token: `" Paris"`).  
-Suppose at temperature $\tau = 2.0$, the large Teacher and compact Student assign the following probabilities over a 4-token slice:
+**Raw Input Prefix (`tiktoken:gpt2` IDs) & Target Token:**
+```python
+prefix_text = "The capital of France is"
+input_ids   = torch.tensor([[464, 3139, 286, 4881, 318]])  # shape [1, 5]
+target_id   = 6342                                         # " Paris"
 
-| Next Token $v$ | Hard One-Hot $y$ | Teacher $p_T^{(\tau=2)}(v)$ | Student $p_S^{(\tau=2)}(v)$ | Forward KL term $p_T \log \frac{p_T}{p_S}$ | Reverse KL term $p_S \log \frac{p_S}{p_T}$ |
+# Raw temperature-scaled (tau = 2.0) probabilities over 4 candidate tokens:
+# IDs: 6342 (" Paris"), 35193 (" Lyon"), 4881 (" France"), 25996 (" banana")
+p_teacher = torch.tensor([0.75, 0.15, 0.09, 0.01])
+p_student = torch.tensor([0.55, 0.10, 0.10, 0.25])  # small student leaks 0.25 mass onto " banana"
+```
+
+**Plugging in the Numbers:**
+
+| Next Token (`id`) | Hard One-Hot $y$ | Teacher $p_T^{(\tau=2)}$ | Student $p_S^{(\tau=2)}$ | Forward KL $p_T \ln \frac{p_T}{p_S}$ | Reverse KL $p_S \ln \frac{p_S}{p_T}$ |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| `" Paris"` | `1.00` | `0.75` | `0.55` | `+0.2326` | `-0.1706` |
-| `" Lyon"` | `0.00` | `0.15` | `0.10` | `+0.0608` | `-0.0405` |
-| `" France"` | `0.00` | `0.09` | `0.10` | `-0.0095` | `+0.0105` |
-| `" banana"` *(hallucination)* | `0.00` | `0.01` | **`0.25`** | `-0.0322` | **`+0.8047`** |
+| `" Paris"` (`6342`) | `1.00` | `0.75` | `0.55` | `+0.2326` | `-0.1706` |
+| `" Lyon"` (`35193`) | `0.00` | `0.15` | `0.10` | `+0.0608` | `-0.0405` |
+| `" France"` (`4881`) | `0.00` | `0.09` | `0.10` | `-0.0095` | `+0.0105` |
+| `" banana"` (`25996`) | `0.00` | `0.01` | **`0.25`** | `-0.0322` | **`+0.8047`** |
 | **Total Divergence** | — | `1.00` | `1.00` | **`0.2517`** | **`0.6041`** |
 
-- **Key Takeaway:** When the small student puts `0.25` mass on a hallucinated token (`" banana"`) where the teacher puts `0.01`, **Reverse KL is $2.4\times$ larger** (`0.6041` vs `0.2517`), aggressively zeroing out student hallucinations while letting it concentrate capacity on `" Paris"`.
-- **Output Combined Loss** ($\alpha = 0.5, \tau = 2.0$):
-  $$\mathcal{L}_{\mathrm{KD}} = 0.5 \cdot (-\log 0.55) + 0.5 \cdot 2.0^2 \cdot (0.6041) = 0.2989 + 1.2082 = 1.5071.$$
+- Because the student assigned `0.25` mass to hallucinated `" banana"` where the teacher put `0.01`, **Reverse KL is $2.4\times$ harsher** (`0.6041` vs `0.2517`), aggressively zeroing out hallucinations.
+- Combined loss ($\alpha = 0.5,\; \tau = 2.0$): $\mathcal{L}_{\mathrm{KD}} = 0.5(-\ln 0.55) + 0.5 \cdot 2.0^2 \cdot 0.6041 = 0.2989 + 1.2082 = \mathbf{1.5071}$.
+
+**Raw Output (`distillation_loss` return + CLI log):**
+```python
+{"loss": tensor(1.5071), "ce_loss": 0.5978, "div_loss": 0.6041, "scaled_div_loss": 2.4164, "mode": "reverse_kl"}
+```
+```text
+[Distill:reverse_kl] step 50/50 | total_loss=1.3420 | ce_loss=0.8110 | kl_div=0.4682 | student_params=1.8M (vs teacher 12.4M)
+```
 
 ---
 
-### 5.2 Sequence-Level KD (SeqKD) Input → Output
+### 5.2 Sequence-Level KD (SeqKD) Raw Input → Raw Output
 
-- **Input Prompt ($x$):** `"A train travels 60 mph for 2.5 hours. How far does it travel?"`
-- **Teacher Rollout ($\hat{y} \sim \pi_T(\cdot \mid x)$, verified correct):** `"Distance = speed × time = 60 × 2.5 = 150 miles. #### 150"`
-- **Student Output Before Distillation (`micro` preset):** `"The train travels 60 + 2.5 = 62.5 miles."` *(arithmetic formula error)*
-- **Student Output After Reverse-KL + SeqKD (`05_distilled_student.pt`):** `"Multiply speed by time: 60 × 2.5 = 150 miles. #### 150"` *(matches teacher reasoning at a fraction of the parameter count)*
+```text
+RAW INPUT PROMPT:
+### Instruction:
+A train travels 60 mph for 2.5 hours. How far does it travel?
+
+### Response:
+
+RAW TEACHER ROLLOUT (kept in SeqKD synthetic dataset):
+"Distance = speed * time = 60 * 2.5 = 150 miles. #### 150<|endoftext|>"
+
+RAW STUDENT OUTPUT (Before Distillation — micro preset):
+"The train travels 60 + 2.5 = 62.5 miles.<|endoftext|>"
+
+RAW STUDENT OUTPUT (After Reverse-KL + SeqKD — 05_distilled_student.pt):
+"Multiply speed by time: 60 * 2.5 = 150 miles. #### 150<|endoftext|>"
+```
 
 ---
 

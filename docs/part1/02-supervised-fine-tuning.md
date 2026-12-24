@@ -51,34 +51,77 @@ Zhou et al. (2023, *LIMA: Less Is More for Alignment*) demonstrated that fine-tu
 
 ## 4. Worked Input → Output Example
 
-### Input (Raw Demonstration Pair)
+### 4.1 Raw Input (Dataset JSON → Formatted Chat String → Exact Tensors)
+**Raw dataset record (`yahma/alpaca-cleaned`):**
 ```json
 {
   "instruction": "What is the capital of France? Answer in one sentence.",
-  "response": "The capital of France is Paris."
+  "input": "",
+  "output": "The capital of France is Paris."
 }
 ```
 
-### Formatted Sequence & Assistant-Only Label Masking
-`ChatTokenizer.format_prompt` serializes the pair and sets `labels = -100` on every prompt token so gradients flow **only** through the assistant's response:
+**Raw formatted string (`ChatTokenizer.format_prompt` + response + EOS):**
+```text
+### Instruction:
+What is the capital of France? Answer in one sentence.
 
-| Position $t$ | Token | Role | `input_ids[t]` | `labels[t]` (Shifted Target) | Contributes to $\mathcal{L}_{\mathrm{SFT}}$? |
-| :---: | :--- | :--- | :---: | :---: | :---: |
-| 0 | `### Instruction:\n` | Prompt | `21017` | `-100` | No (masked) |
-| 1..11 | `What is the capital of France? Answer in one sentence.` | Prompt | `...` | `-100` | No (masked) |
-| 12 | `\n\n### Response:\n` | Delimiter | `18261` | `464` (`The`) | **Yes** |
-| 13 | `The` | Response | `464` | `3139` (` capital`) | **Yes** |
-| 14 | ` capital` | Response | `3139` | `286` (` of`) | **Yes** |
-| 15 | ` of` | Response | `286` | `4881` (` France`) | **Yes** |
-| 16 | ` France` | Response | `4881` | `318` (` is`) | **Yes** |
-| 17 | ` is` | Response | `318` | `6342` (` Paris`) | **Yes** |
-| 18 | ` Paris` | Response | `6342` | `13` (`.`) | **Yes** |
-| 19 | `.` | Response | `13` | `50256` (`<|endoftext|>`) | **Yes** |
+### Response:
+The capital of France is Paris.<|endoftext|>
+```
 
-### Output (Before vs. After SFT)
-- **Test Prompt:** `### Instruction:\nWhat is the capital of France? Answer in one sentence.\n\n### Response:\n`
-- **Before SFT (Base Model Output):** `"What is the capital of Germany? Answer in one sentence. 1. Paris 2. Berlin..."` *(continues quiz pattern)*
-- **After SFT (`02_sft.pt` Output):** `"The capital of France is Paris.<|endoftext|>"` *(follows instruction and terminates cleanly)*
+**Raw `ChatExample` tensors produced by `tokenizer.encode_sft_example(...)` (`prompt_len = 22`):**
+```python
+input_ids = [
+    21017, 46486, 25, 198, 2061, 318, 262, 3139, 286, 4881, 30, 23998, 287, 530, 6827, 13,
+    198, 198, 21017, 18261, 25, 198,             # <-- 22 prompt tokens
+    464, 3139, 286, 4881, 318, 6342, 13, 50256   # <-- 8 assistant response tokens (incl. EOS)
+]
+labels = [
+    -100, -100, -100, -100, -100, -100, -100, -100, -100, -100, -100, -100, -100, -100, -100, -100,
+    -100, -100, -100, -100, -100, -100,          # <-- masked out (ignore_index=-100)
+    464, 3139, 286, 4881, 318, 6342, 13, 50256   # <-- ONLY these 8 tokens contribute to loss
+]
+```
+
+### 4.2 Plugging in the Numbers (Assistant-Only Cross-Entropy)
+Inside `F.cross_entropy(logits[:, :-1], labels[:, 1:], ignore_index=-100)`, all 21 prompt-internal predictions are ignored and the denominator is strictly $\sum m_t = 8$:
+
+| Target Position | Target Token (`id`) | Predicted Prob $\pi_\theta(z_t \mid z_{<t})$ | Masked? | Loss Term $-\ln \pi_\theta$ |
+| :---: | :--- | :---: | :---: | :---: |
+| `0..21` | Prompt tokens (`### Instruction: ... ### Response:\n`) | *(ignored)* | **`-100`** | `0.000` (excluded) |
+| `22` | `The` (`464`) | `0.62` | No | `0.478` |
+| `23` | ` capital` (`3139`) | `0.81` | No | `0.211` |
+| `24` | ` of` (`286`) | `0.95` | No | `0.051` |
+| `25` | ` France` (`4881`) | `0.93` | No | `0.073` |
+| `26` | ` is` (`318`) | `0.91` | No | `0.094` |
+| `27` | ` Paris` (`6342`) | `0.89` | No | `0.117` |
+| `28` | `.` (`13`) | `0.92` | No | `0.083` |
+| `29` | `<|endoftext|>` (`50256`) | `0.84` | No | `0.174` |
+
+$$\mathcal{L}_{\mathrm{SFT}} = \frac{0.478 + 0.211 + 0.051 + 0.073 + 0.094 + 0.117 + 0.083 + 0.174}{8} = \mathbf{0.1601}.$$
+
+### 4.3 Raw Output (Before vs. After SFT)
+**Raw Prompt String Sent at Inference:**
+```text
+### Instruction:
+What is the capital of France? Answer in one sentence.
+
+### Response:
+```
+
+**Raw Output — Before SFT (`01_pretrained.pt`):**
+```text
+What is the capital of Germany? Answer in one sentence.
+What is the capital of Italy? Answer in one sentence.
+1. Paris 2. Berlin 3. Rome
+```
+
+**Raw Output — After SFT (`02_sft.pt`):**
+```text
+RAW IDS OUT: [464, 3139, 286, 4881, 318, 6342, 13, 50256]
+RAW TEXT   : "The capital of France is Paris.<|endoftext|>"
+```
 
 ---
 

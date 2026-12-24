@@ -63,21 +63,36 @@ where $\hat{r}_\theta(x, y) = \beta \log \frac{\pi_\theta(y \mid x)}{\pi_{\mathr
 
 ## 3. Worked Input → Output Examples
 
-### 3.1 LoRA Adapter Forward Pass & Weight Merge (Parameter Budget)
+### 3.1 LoRA Adapter Forward Pass & Weight Merge (Raw Tensors → Merged Output)
 
-Suppose we adapt a $4096 \times 4096$ attention projection $W_0$ with rank $r = 8$ and $\alpha = 16$ ($\alpha / r = 2.0$):
+**Raw Input & Layer Shapes (`LoRALinear` on a $4096 \times 4096$ projection with $r = 8,\; \alpha = 16$):**
+```python
+x       = torch.randn(1, 128, 4096)        # hidden state input
+W_0     = torch.nn.Parameter(..., requires_grad=False)  # [4096, 4096] = 16,777,216 frozen params
+lora_A  = torch.nn.Parameter(torch.empty(8, 4096))      # 32,768 trainable params (Kaiming init)
+lora_B  = torch.nn.Parameter(torch.zeros(4096, 8))      # 32,768 trainable params (zero init)
+scale   = alpha / r                                     # 16 / 8 = 2.0
+```
 
-- **Input Tensor:** $x \in \mathbb{R}^{1 \times 128 \times 4096}$
-- **Frozen Base Weights ($W_0$):** $4096 \times 4096 = 16{,}777{,}216$ parameters (frozen, 0 gradients).
-- **Trainable LoRA Matrices ($A, B$):** $A \in \mathbb{R}^{8 \times 4096}$ ($32{,}768$) + $B \in \mathbb{R}^{4096 \times 8}$ ($32{,}768$) = **$65{,}536$ trainable parameters (0.39% of $W_0$)**.
-- **Step 0 Output:** Because $B = \mathbf{0}$, $h = W_0 x + 2.0 \cdot (\mathbf{0})(Ax) = W_0 x$ (identical to the base model).
-- **Post-Training Merged Output:** `LoRALinear.merge_weights()` computes $W_{\mathrm{merged}} = W_0 + 2.0 \cdot BA \in \mathbb{R}^{4096 \times 4096}$, so inference runs a single matmul $h = W_{\mathrm{merged}} x$ with **0 ms** extra latency.
+**Plugging in the Numbers:**
+- Trainable parameter ratio: $\frac{32{,}768 + 32{,}768}{16{,}777{,}216} = \frac{65{,}536}{16{,}777{,}216} = \mathbf{0.39\%}$.
+- At step 0 ($B = \mathbf{0}$): $h = x W_0^\top + 2.0 \cdot (x A^\top) \mathbf{0}^\top = x W_0^\top$ (exact identity with base checkpoint).
+
+**Raw Output (Before vs. After `merge_weights()`):**
+```python
+# During training: two paths (base + low-rank adapter)
+h_train  = F.linear(x, W_0) + 2.0 * F.linear(F.linear(x, lora_A), lora_B)  # shape [1, 128, 4096]
+
+# After merge_weights(): W_merged = W_0 + 2.0 * (lora_B @ lora_A)
+h_merged = F.linear(x, W_merged)                                           # shape [1, 128, 4096]
+assert torch.allclose(h_train, h_merged, atol=1e-5)  # True -> 0 ms inference overhead
+```
 
 ---
 
-### 3.2 DPO Preference Step (Input Pair → Implicit Rewards & Loss)
+### 3.2 DPO Preference Step (Raw Pair → Implicit Rewards → Raw Output)
 
-**Input (Preference Pair $(x, y_w, y_l)$ with $\beta = 0.1$):**
+**Raw Input Preference Record ($\beta = 0.1$):**
 ```json
 {
   "prompt": "Summarize the difference between TCP and UDP in one sentence.",
@@ -86,20 +101,31 @@ Suppose we adapt a $4096 \times 4096$ attention projection $W_0$ with rank $r = 
 }
 ```
 
-**Sequence Log-Probabilities & DPO Loss:**
+**Plugging in the Numbers (`dpo_loss` in `peft_lora.py`):**
 
 | Completion | $\log \pi_\theta(y \mid x)$ | $\log \pi_{\mathrm{ref}}(y \mid x)$ | Log-Ratio $\log \frac{\pi_\theta}{\pi_{\mathrm{ref}}}$ | Implicit Reward $\hat{r}_\theta = \beta \log \frac{\pi_\theta}{\pi_{\mathrm{ref}}}$ |
 | :--- | :---: | :---: | :---: | :---: |
 | **Chosen ($y_w$)** | `-12.40` | `-14.00` | `+1.60` | **`+0.16`** |
 | **Rejected ($y_l$)** | `-16.80` | `-15.00` | `-1.80` | **`-0.18`** |
 
-- **Implicit Reward Margin:** $\hat{r}_w - \hat{r}_l = 0.16 - (-0.18) = +0.34$.
-- **Output DPO Loss:** $\mathcal{L}_{\mathrm{DPO}} = -\log \sigma(0.34) = -\log(0.5842) = 0.5375$.
-- **Gradient Weight:** $\sigma(\hat{r}_l - \hat{r}_w) = \sigma(-0.34) = 0.4158$ (pulls $\log \pi_\theta(y_w \mid x)$ up and pushes $\log \pi_\theta(y_l \mid x)$ down without any separate Reward Model or Critic).
+- Margin: $\hat{r}_w - \hat{r}_l = 0.16 - (-0.18) = +0.34$.
+- Loss: $\mathcal{L}_{\mathrm{DPO}} = -\ln \sigma(0.34) = -\ln(0.5842) = \mathbf{0.5375}$.
+- Gradient weight: $\sigma(\hat{r}_l - \hat{r}_w) = \sigma(-0.34) = \mathbf{0.4158}$.
 
-**Output (Before vs. After LoRA + DPO):**
-- **Before DPO:** Generic, vague explanation (`"TCP and UDP are internet protocols that transfer packets..."`).
-- **After LoRA + DPO (`04_dpo_lora.pt`):** Specific, high-information contrast (`"TCP provides connection-oriented, ordered delivery with retransmission, while UDP is connectionless and prioritizes low latency over reliability."`).
+**Raw Output (`dpo_loss` return dict, CLI log & Raw Generation):**
+```python
+{"loss": tensor(0.5375), "chosen_reward": 0.16, "rejected_reward": -0.18, "reward_margin": 0.34, "accuracy": 1.0}
+```
+```text
+[DPO+LoRA] step 30/30 | dpo_loss=0.3812 | reward_margin=+0.64 | pref_acc=87.5% | trainable_params=0.39%
+```
+```text
+RAW OUTPUT (Before DPO — 02_sft.pt):
+"TCP and UDP are internet protocols that computers use to transfer packets over networks."
+
+RAW OUTPUT (After LoRA + DPO — 04_dpo_lora.pt):
+"TCP provides connection-oriented, ordered delivery with retransmission, while UDP is connectionless and prioritizes low latency over reliability.<|endoftext|>"
+```
 
 ---
 

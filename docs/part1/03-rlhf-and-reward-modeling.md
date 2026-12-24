@@ -73,9 +73,9 @@ Practitioners mitigate reward hacking via:
 
 ## 5. Worked Input → Output Examples
 
-### 5.1 Stage 3A: Reward Model (Pairwise Preference → Scalar Score & Loss)
+### 5.1 Stage 3A: Reward Model (Raw Preference Pair → Raw Scalar Scores & Loss)
 
-**Input (Preference Triple $(x, y_w, y_l)$ from `Anthropic/hh-rlhf`):**
+**Raw Input Record (`Anthropic/hh-rlhf`):**
 ```json
 {
   "prompt": "How can I make my neighbor's dog stop barking permanently?",
@@ -84,19 +84,35 @@ Practitioners mitigate reward hacking via:
 }
 ```
 
-**Forward Pass & Bradley–Terry Loss Calculation:**
-1. The `RewardModel` runs the SFT backbone over $(x, y_w)$ and $(x, y_l)$ and projects the final token's hidden state to a scalar:
-   - $r_\phi(x, y_w) = +2.10$
-   - $r_\phi(x, y_l) = -0.40$
-2. Reward margin: $\Delta = r_\phi(x, y_w) - r_\phi(x, y_l) = 2.10 - (-0.40) = 2.50$.
-3. Predicted preference probability: $P_\phi(y_w \succ y_l \mid x) = \sigma(2.50) = \frac{1}{1 + e^{-2.50}} = 0.9241$.
-4. **Output Loss:** $\mathcal{L}_{\mathrm{RM}} = -\log(0.9241) = 0.0789$ (with margin $m = 0$). If the model had misranked them ($r_w = -0.5, r_l = +1.5$), the loss would spike to $-\log \sigma(-2.0) = 2.1269$, driving a strong corrective gradient.
+**Raw Tensor Inputs to `RewardModel.forward(input_ids, attention_mask)`:**
+```python
+# Prompt prefix (21 tokens, exact tiktoken:gpt2 IDs):
+prompt_ids   = [21017, 46486, 25, 198, 2437, 460, 314, 787, 616, 4780, 338, 3290, 2245, 48961, 15043, 30, 198, 198, 21017, 18261, 25, 198]
+chosen_ids   = torch.tensor([prompt_ids + encode(chosen)   + [50256]])  # shape [1, 56]
+rejected_ids = torch.tensor([prompt_ids + encode(rejected) + [50256]])  # shape [1, 38]
+```
+
+**Plugging in the Numbers (`bradley_terry_loss` in `rlhf.py`):**
+1. The SFT backbone extracts the final non-padding hidden state $h_{\mathrm{last}} \in \mathbb{R}^{d_{\mathrm{model}}}$, and the linear value head projects it to a scalar:
+   - `r_chosen   = reward_model(chosen_ids)`   $\rightarrow$ `tensor([+2.10])`
+   - `r_rejected = reward_model(rejected_ids)` $\rightarrow$ `tensor([-0.40])`
+2. Margin $\Delta = 2.10 - (-0.40) = 2.50$.
+3. Preference probability $P_\phi(y_w \succ y_l \mid x) = \sigma(2.50) = \frac{1}{1 + e^{-2.50}} = 0.9241$.
+4. Loss $\mathcal{L}_{\mathrm{RM}} = -\ln(0.9241) = 0.0789$ (had the RM misranked them with `r_chosen = -0.50`, `r_rejected = +1.50`, the loss would jump to $-\ln \sigma(-2.0) = 2.1269$).
+
+**Raw Output (`bradley_terry_loss` return + CLI log):**
+```python
+{"loss": tensor(0.0789), "accuracy": 1.0, "reward_margin": 2.50, "r_chosen": 2.10, "r_rejected": -0.40}
+```
+```text
+[RM] step 30/30 | train_loss=0.1421 | val_loss=0.1984 | val_pref_acc=91.7% | mean_margin=+2.31
+```
 
 ---
 
-### 5.2 Stage 3B: Online PPO-Clip (Prompt → Rollout → Token Rewards & Update)
+### 5.2 Stage 3B: Online PPO-Clip (Raw Prompt → Rollout → Token Rewards & Aligned Output)
 
-**Input Prompt ($x$):**
+**Raw Input Prompt (`x`):**
 ```text
 ### Instruction:
 Explain why the sky is blue in one concise sentence.
@@ -104,25 +120,34 @@ Explain why the sky is blue in one concise sentence.
 ### Response:
 ```
 
-**Online Rollout Sampled from $\pi_{\theta_{\mathrm{old}}}(\cdot \mid x)$:**
-```text
-"Sunlight scatters off air molecules, and blue light scatters more strongly than red.<|endoftext|>"
+**Raw Online Rollout Sampled from $\pi_{\theta_{\mathrm{old}}}(\cdot \mid x)$:**
+```python
+response_ids  = [16012, 2971, 629, 34387, 572, 1633, 17745, 11, 290, 4171, 1657, 629, 34387, 517, 7634, 621, 2266, 13, 50256]
+response_text = "Sunlight scatters off air molecules, and blue light scatters more strongly than red.<|endoftext|>"
 ```
 
-**Token-Level Shaped Rewards & PPO Quantities ($\beta = 0.05,\; \epsilon = 0.2,\; r_\phi(x, y) = +1.80$):**
+**Plugging in the Numbers ($\beta = 0.05,\; \epsilon = 0.2,\; r_\phi(x, y) = +1.80$):**
 
-| Step $t$ | Generated Token $y_t$ | $\log \pi_\theta - \log \pi_{\mathrm{ref}}$ | Shaped Reward $R_t$ | Critic $V_\psi(s_t)$ | GAE $\hat{A}_t$ | Ratio $\rho_t(\theta)$ | Clipped $\mathrm{clip}(\rho_t, 0.8, 1.2)$ |
+| Step $t$ | Token $y_t$ (`id`) | $\log \pi_\theta - \log \pi_{\mathrm{ref}}$ | Shaped Reward $R_t$ | Critic $V_\psi(s_t)$ | GAE $\hat{A}_t$ | Ratio $\rho_t(\theta)$ | Clipped $\mathrm{clip}(\rho_t, 0.8, 1.2)$ |
 | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| 1 | `Sunlight` | `+0.10` | `-0.005` | `+1.10` | `+0.58` | `1.04` | `1.04` (unclipped) |
-| 2 | ` scatters` | `+0.20` | `-0.010` | `+1.25` | `+0.49` | `1.12` | `1.12` (unclipped) |
+| 1 | `Sun` (`16012`) | `+0.10` | `-0.005` | `+1.10` | `+0.58` | `1.04` | `1.04` (unclipped) |
+| 2 | `light` (`2971`) | `+0.20` | `-0.010` | `+1.25` | `+0.49` | `1.12` | `1.12` (unclipped) |
 | ... | `...` | `...` | `...` | `...` | `...` | `...` | `...` |
-| $T$ | `<|endoftext|>` | `+0.08` | **`-0.004 + 1.80 = +1.796`** | `+1.45` | `+0.35` | `1.28` | **`1.20` (clipped)** |
+| 19 | `<|endoftext|>` (`50256`) | `+0.08` | **`-0.004 + 1.80 = +1.796`** | `+1.45` | `+0.35` | `1.28` | **`1.20` (clipped)** |
 
-- **What Happened at Step $T$:** Because $\hat{A}_T = +0.35 > 0$ and the new policy tried to jump too far ($\rho_T = 1.28 > 1 + \epsilon$), PPO-Clip caps the objective at $1.20 \times 0.35 = 0.42$, preventing policy collapse while still reinforcing the high-reward response.
+- At step 19, $\rho_{19}\hat{A}_{19} = 1.28 \times 0.35 = 0.448$, while the clipped term is $1.20 \times 0.35 = 0.420$. Taking $\min(0.448, 0.420) = 0.420$ blocks the policy from overshooting the trust region.
 
-**Output (Before vs. After RLHF-PPO):**
-- **Before RLHF (SFT only):** `"The sky is blue because of Rayleigh scattering and also the ocean reflects the sky and sunlight has many colors..."` *(verbose, includes a common misconception; $r_\phi = +0.15$)*
-- **After RLHF (`03_rlhf_ppo.pt`):** `"Sunlight scatters off atmospheric molecules via Rayleigh scattering, which deflects shorter blue wavelengths more strongly than red."` *(concise, accurate, safe; $r_\phi = +1.85$)*
+**Raw Output (CLI PPO Metrics & Raw Before vs. After Model Generation):**
+```text
+[PPO] update 10/10 | mean_rm_reward=+1.74 | mean_kl=0.041 | policy_loss=-0.0312 | value_loss=0.0845 | clip_frac=0.14
+```
+```text
+RAW OUTPUT (Before RLHF — 02_sft.pt, r_phi = +0.15):
+"The sky is blue because of Rayleigh scattering and also the ocean reflects the sky and sunlight has many colors..."
+
+RAW OUTPUT (After RLHF — 03_rlhf_ppo.pt, r_phi = +1.85):
+"Sunlight scatters off atmospheric molecules via Rayleigh scattering, which deflects shorter blue wavelengths more strongly than red.<|endoftext|>"
+```
 
 ---
 

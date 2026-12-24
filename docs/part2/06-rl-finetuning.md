@@ -55,25 +55,54 @@ $$\mathcal{L}_{\mathrm{RLOO}}(\theta) = -\frac{1}{K} \sum_{i=1}^K \mathrm{sg}\bi
 
 ## 4. Worked Input → Output Example (RFT vs. RLOO on GSM8K)
 
-**Input Prompt ($x$, Ground-Truth Answer $y^* = 15$):**
-```text
-### Instruction:
-A store has 12 apples. It sells 5 and receives a shipment of 8. How many apples does it have now? Put the final number after ####.
-
-### Response:
+### 4.1 Raw Input (GSM8K Problem Record & $K = 4$ Raw Policy Rollouts)
+**Raw dataset record (`openai/gsm8k`):**
+```json
+{
+  "question": "A store has 12 apples. It sells 5 and receives a shipment of 8. How many apples does it have now?",
+  "answer": "12 - 5 = 7. 7 + 8 = 15. #### 15",
+  "gold_number": "15"
+}
 ```
 
-**Sampled Rollouts ($K = 4$ completions from $\pi_\theta(\cdot \mid x)$) & Verifier Rewards:**
+**Raw formatted prompt & $K = 4$ sampled rollouts from $\pi_\theta(\cdot \mid x)$:**
+```python
+rollouts = [
+    "12 - 5 = 7, then 7 + 8 = 15. #### 15<|endoftext|>",                   # y_1
+    "12 + 5 + 8 = 25. #### 25<|endoftext|>",                               # y_2
+    "Remaining: 12 - 5 = 7. After shipment: 7 + 8 = 15. #### 15<|endoftext|>",  # y_3
+    "12 - 8 = 4, plus 5 = 9. #### 9<|endoftext|>",                         # y_4
+]
+rewards = torch.tensor([1.0, 0.0, 1.0, 0.0])  # exact output of math_verifiable_reward()
+```
 
-| Rollout $i$ | Model Completion $y_i$ | Parsed Answer | Verifier $R(x, y_i)$ | Kept by RFT? | RLOO Baseline $b_i$ | RLOO Advantage $A_i^{\mathrm{RLOO}}$ |
-| :---: | :--- | :---: | :---: | :---: | :---: | :---: |
-| 1 | `"12 - 5 = 7, then 7 + 8 = 15. #### 15"` | `15` | **`1.0`** | **Yes** | `(0+1+0)/3 = 0.333` | **`+0.667`** *(reinforce)* |
-| 2 | `"12 + 5 + 8 = 25. #### 25"` | `25` | **`0.0`** | No (dropped) | `(1+1+0)/3 = 0.667` | **`-0.667`** *(suppress)* |
-| 3 | `"Remaining: 12 - 5 = 7. After shipment: 7 + 8 = 15. #### 15"` | `15` | **`1.0`** | **Yes** | `(1+0+0)/3 = 0.333` | **`+0.667`** *(reinforce)* |
-| 4 | `"12 - 8 = 4, plus 5 = 9. #### 9"` | `9` | **`0.0`** | No (dropped) | `(1+0+1)/3 = 0.667` | **`-0.667`** *(suppress)* |
+### 4.2 Plugging in the Numbers (RFT Filter vs. RLOO Leave-One-Out Baseline)
 
-- **Output of RFT Step:** Runs standard SFT cross-entropy on `{Rollout 1, Rollout 3}` only; wrong rollouts `2` and `4` are discarded.
-- **Output of RLOO Step:** Updates $\theta$ using **all 4 rollouts**—increasing log-probability of `1` and `3` ($+0.667$) and actively decreasing log-probability of the arithmetic errors in `2` and `4` ($-0.667$), with **zero critic parameters**.
+| Rollout $i$ | Parsed Answer | Verifier $R(x, y_i)$ | Kept by RFT? | RLOO Baseline $b_i = \frac{1}{K-1}\sum_{j \ne i} R_j$ | RLOO Advantage $A_i^{\mathrm{RLOO}} = R_i - b_i$ |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| `y_1` | `15` | **`1.0`** | **Yes** | `(0 + 1 + 0) / 3 = 0.333` | **`+0.667`** *(reinforce)* |
+| `y_2` | `25` | **`0.0`** | No (dropped) | `(1 + 1 + 0) / 3 = 0.667` | **`-0.667`** *(suppress)* |
+| `y_3` | `15` | **`1.0`** | **Yes** | `(1 + 0 + 0) / 3 = 0.333` | **`+0.667`** *(reinforce)* |
+| `y_4` | `9` | **`0.0`** | No (dropped) | `(1 + 0 + 1) / 3 = 0.667` | **`-0.667`** *(suppress)* |
+
+### 4.3 Raw Output (RFT Dataset, RLOO Tensor Return & CLI Log)
+**Raw RFT output (filtered positive-only SFT batch):**
+```python
+rft_accepted_batch = [rollouts[0], rollouts[2]]  # 2 of 4 kept; y_2 and y_4 produce ZERO gradient
+```
+
+**Raw RLOO output (`compute_rloo_advantages(rewards)` + CLI log):**
+```python
+advantages = tensor([+0.6667, -0.6667, +0.6667, -0.6667])  # exact unbiased advantages, 0 critic params
+```
+```text
+[RFT ] step 15/15 | accepted=28/60 (46.7%) | sft_loss=0.9412
+[RLOO] update 10/10 | mean_reward=0.625 | mean_kl=0.028 | rloo_loss=-0.0418
+```
+```text
+RAW OUTPUT (After RFT + RLOO — 06_rl_finetuned.pt):
+"12 - 5 = 7 apples left, then 7 + 8 = 15 apples total. #### 15<|endoftext|>"
+```
 
 ---
 

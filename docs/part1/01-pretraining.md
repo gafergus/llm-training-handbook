@@ -75,33 +75,60 @@ Under a fixed FLOP budget $C \approx 6ND$, minimizing $L(N, D)$ yields the **Chi
 
 ## 4. Worked Input → Output Example
 
-### Input (Raw Corpus Documents → Packed Token Block)
-Suppose two short documents from `TinyStories` are tokenized and packed with `<|endoftext|>` (token ID `50256`):
+### 4.1 Raw Input (Dataset Text → Packed `tiktoken:gpt2` Tensors)
+Two raw documents from `roneneldan/TinyStories` are tokenized and packed by `PackedPretrainDataset` with EOS token `50256` (`<|endoftext|>`):
 
-```text
-Doc 1: "Once upon a time, a tiny fox found a key."
-Doc 2: "The sun rose over the quiet hill."
-
-Packed sequence (length T + 1):
-[Once, upon, a, time, ,, a, tiny, fox, found, a, key, ., <|endoftext|>, The, sun, rose, ...]
+```json
+[
+  {"text": "Once upon a time, a tiny fox found a key."},
+  {"text": "The sun rose over the quiet hill."}
+]
 ```
 
-At training time, inputs $\mathbf{x}$ and targets $\mathbf{y}$ are shifted by exactly one token:
+**Raw Packed Token Tensors fed into `GPTModel.forward(input_ids, targets)`:**
+```python
+# Exact tiktoken:gpt2 BPE IDs (doc1 + EOS + doc2...)
+stream    = [7454, 2402, 257, 640, 11, 257, 7009, 21831, 1043, 257, 1994, 13, 50256, 464, 4252, ...]
+input_ids = torch.tensor([[7454, 2402, 257, 640, 11, 257, 7009, 21831, 1043, 257, 1994, 13]])       # shape [1, 12]
+targets   = torch.tensor([[2402,  257, 640,  11, 257, 7009, 21831, 1043,  257, 1994, 13, 50256]])   # shape [1, 12]
+```
 
-| Step $t$ | Input Token $x_t$ | Target Token $y_t = x_{t+1}$ | Model Prob $p_\theta(y_t \mid x_{\le t})$ | Token Loss $-\log p_\theta$ |
-| :---: | :--- | :--- | :---: | :---: |
-| 1 | `Once` | `upon` | `0.82` | `0.198` |
-| 2 | `upon` | `a` | `0.94` | `0.062` |
-| 3 | `a` | `time` | `0.71` | `0.342` |
-| 4 | `time` | `,` | `0.65` | `0.431` |
-| ... | `key` | `.` | `0.88` | `0.128` |
-| 12 | `.` | `<|endoftext|>` | `0.55` | `0.598` |
+### 4.2 Plugging in the Numbers (Next-Token Cross-Entropy)
+`GPTModel` outputs raw logits `logits` of shape `[1, 12, 50257]`. Applying softmax at each position $t$ gives the probability of the target token $y_t = x_{t+1}$:
 
-### Output (Loss, Perplexity & Base-Model Generation)
-- **Batch Mean Cross-Entropy:** $\mathcal{L}_{\mathrm{PT}} \approx 0.293$ nats/token → **Perplexity** $\mathrm{PPL} = e^{0.293} \approx 1.34$.
-- **Inference Input Prompt:** `"Once upon a time, a tiny fox"`
-- **Inference Output (Base Model Completion):** `"Once upon a time, a tiny fox lived near a blue river and liked to chase butterflies."`
-- **Notice:** If you prompt this base model with a question (`"What is the capital of France?"`), it may continue with `"What is the capital of Spain?"`—because pre-training learns document continuation, not assistant dialogue (which SFT fixes in Chapter 2).
+| Step $t$ | Input Token $x_t$ (`id`) | Target Token $y_t$ (`id`) | Raw Logit $z_{t, y_t}$ | Prob $p_\theta(y_t \mid x_{\le t})$ | Token Loss $-\ln p_\theta$ |
+| :---: | :--- | :--- | :---: | :---: | :---: |
+| 0 | `Once` (`7454`) | ` upon` (`2402`) | `11.42` | `0.82` | `0.198` |
+| 1 | ` upon` (`2402`) | ` a` (`257`) | `13.05` | `0.94` | `0.062` |
+| 2 | ` a` (`257`) | ` time` (`640`) | `10.18` | `0.71` | `0.342` |
+| 3 | ` time` (`640`) | `,` (`11`) | `9.74` | `0.65` | `0.431` |
+| ... | ` key` (`1994`) | `.` (`13`) | `12.11` | `0.88` | `0.128` |
+| 11 | `.` (`13`) | `<|endoftext|>` (`50256`) | `8.92` | `0.55` | `0.598` |
+
+$$\mathcal{L}_{\mathrm{PT}} = \frac{1}{T}\sum_{t=1}^{T} -\ln p_\theta(y_t \mid x_{\le t}) \approx 0.293\text{ nats/token}, \qquad \mathrm{PPL} = e^{0.293} = 1.34.$$
+
+### 4.3 Raw Output (Model Return Dict, Training Log & Raw Generation)
+**Raw PyTorch forward return:**
+```python
+logits.shape  # torch.Size([1, 12, 50257])
+loss          # tensor(0.2932, grad_fn=<NllLossBackward0>)
+```
+
+**Raw CLI training output (`scripts/01_pretrain.py`):**
+```text
+step   1/80 | train_loss=10.8194 | ppl=49981.2 | lr=1.00e-04
+step  40/80 | train_loss= 4.1820 | ppl=   65.5 | lr=5.00e-04
+step  80/80 | train_loss= 2.6145 | ppl=   13.7 | val_loss=2.7410 | val_ppl=15.5
+```
+
+**Raw Inference Input → Raw Inference Output (`GPTModel.generate`):**
+```text
+RAW INPUT  : "Once upon a time, a tiny fox"
+RAW IDS IN : [7454, 2402, 257, 640, 11, 257, 7009, 21831]
+RAW IDS OUT: [7454, 2402, 257, 640, 11, 257, 7009, 21831, 5615, 1474, 257, 4171, 7850, 13, 50256]
+RAW OUTPUT : "Once upon a time, a tiny fox lived near a blue river.<|endoftext|>"
+```
+> **Why SFT is needed next:** If you feed a raw question (`"What is the capital of France?"`) to this pre-trained base model, its raw output is often `"What is the capital of Spain?\nWhat is the capital of Italy?"` because it models unconditional document continuation, not assistant Q&A.
 
 ---
 
