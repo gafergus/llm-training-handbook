@@ -65,11 +65,42 @@ $$L(N, D) = E + \frac{A}{N^\alpha} + \frac{B}{D^\beta}, \qquad \alpha \approx 0.
 
 Under a fixed FLOP budget $C \approx 6ND$, minimizing $L(N, D)$ yields the **Chinchilla ratio**: $D^* \approx 20 N$ (roughly 20 tokens per parameter). Modern inference-constrained models (e.g., Llama-3 8B trained on 15T tokens) intentionally **over-train** far past the Chinchilla optimum ($D \gg 20N$) to minimize serving FLOPs at a target quality level.
 
-### 3.2 Optimization Recipe
-- **Decoupled AdamW** ($\beta_1 = 0.9, \beta_2 = 0.95$, weight decay $\lambda = 0.1$): Weight decay is applied *only* to 2D+ weight matrices, never to 1D RMSNorm scales or biases (`build_adamw` in `pretrain.py`).
-- **Cosine Decay with Linear Warmup:** Linear warmup over the first ~5–15% of steps prevents early Adam variance instability; cosine decay down to $0.1 \times \eta_{\max}$ steadily anneals into flatter minima.
-- **Residual Init Scaling:** Output projections (`o_proj`, `down_proj`) are initialized with $\sigma = 0.02 / \sqrt{2 L}$ to keep residual stream variance $\mathcal{O}(1)$ at initialization regardless of depth $L$.
-- **Global Gradient Clipping:** Clamping $\|\nabla \mathcal{L}\|_2 \le 1.0$ prevents occasional loss spikes from destabilizing momentum buffers.
+### 3.2 Optimization Recipe & Training Stability Mechanics
+- **Decoupled AdamW** ($\beta_1 = 0.9, \beta_2 = 0.95$, weight decay $\lambda = 0.1$): Standard L2 regularization couples weight decay with Adam's adaptive denominator $\sqrt{\hat{v}_t}$. Decoupled AdamW applies $-\eta \lambda \theta$ directly to 2D+ projection matrices while **excluding** 1D RMSNorm scales and biases (`build_adamw` in `pretrain.py`), preventing normalization scales from shrinking toward zero.
+- **Cosine Decay with Linear Warmup:** At initialization, Adam's second-moment estimate $v_t$ is noisy; linear warmup over the first 5–15% of steps prevents early gradient spikes from poisoning momentum buffers. Cosine annealing down to $0.1 \times \eta_{\max}$ lets the optimizer settle into wider, lower-loss basins.
+- **Residual Init Scaling:** Without scaling, summing $L$ residual branches grows variance as $\mathcal{O}(L)$, saturating attention softmaxes. Scaling output projections (`o_proj`, `down_proj`) by $\sigma = 0.02 / \sqrt{2 L}$ keeps the residual stream variance $\mathcal{O}(1)$ at step 0 regardless of depth.
+- **Global Gradient Clipping:** Clamping $\|\nabla \mathcal{L}\|_2 \le 1.0$ catches rare corrupt/outlier batches before they corrupt Adam's exponential moving averages.
+- **Mixed Precision (`bf16` / `fp16`):** Matrix multiplications run in 16-bit for $2\times$ throughput while master weights, Adam moments, and softmax/RMSNorm reductions stay in `fp32` for numerical stability.
+
+### 3.3 Tensor-Shape Walkthrough of One Forward & Backward Pass
+Trace a single batch of $B = 2$ packed sequences of length $T = 128$ through `GPTModel` (`tiny`: $d_{\mathrm{model}} = 256,\; H = 8,\; H_{\mathrm{kv}} = 2,\; d_h = 32,\; d_{\mathrm{ff}} = 704,\; V = 50{,}257$):
+
+| Stage | Operation | Input Shape | Output Shape | What Happens Mechanically |
+| :--- | :--- | :---: | :---: | :--- |
+| 1 | Token Embedding (`wte`) | `[2, 128]` (int64) | `[2, 128, 256]` | Table lookup mapping each BPE ID to a dense vector |
+| 2 | Pre-Norm (`RMSNorm`) | `[2, 128, 256]` | `[2, 128, 256]` | Normalizes RMS magnitude to 1 without mean-centering |
+| 3 | Q / K / V Projections | `[2, 128, 256]` | Q: `[2, 8, 128, 32]`<br>K,V: `[2, 2, 128, 32]` | GQA uses $4\times$ fewer KV heads; each KV head is shared by 4 query heads |
+| 4 | RoPE (`apply_rope`) | Q, K | Same | Rotates adjacent coordinate pairs by angle $m\theta_i$ so $q_m^\top k_n$ depends only on $n - m$ |
+| 5 | Causal Attention | Q, K, V | `[2, 128, 256]` | Upper-triangular $-\infty$ mask prevents token $t$ from attending to future tokens $> t$ |
+| 6 | Residual + SwiGLU FFN | `[2, 128, 256]` | `[2, 128, 256]` | `w_down(silu(w_gate(x)) * w_up(x))` acts as a learned key-value memory lookup |
+| 7 | LM Head (Weight-Tied) | `[2, 128, 256]` | `[2, 128, 50257]` | Projects hidden states to vocabulary logits using transposed `wte` weights |
+| 8 | Cross-Entropy + Backprop | Logits & Targets | Scalar loss | Gradient $\frac{\partial \mathcal{L}}{\partial z_{t,v}} = p_\theta(v \mid x_{\le t}) - \mathbb{1}[v = y_t]$ pushes true token logit up and all others down |
+
+### 3.4 Exact Gradient Mechanics on a Single Token
+At step $t$, the gradient of cross-entropy with respect to the raw logit vector $z_t \in \mathbb{R}^{|\mathcal{V}|}$ is remarkably clean:
+
+$$\frac{\partial \mathcal{L}_t}{\partial z_{t, v}} = p_\theta(v \mid x_{\le t}) - \mathbb{1}[v = y_t].$$
+
+- For the **true next token** $y_t$: gradient is $p_\theta(y_t) - 1 < 0$, so gradient descent (`z -= lr * grad`) **increases** $z_{t, y_t}$. If the model was confident ($p = 0.94$), the update is tiny (`-0.06`); if surprised ($p = 0.01$), the update is massive (`-0.99`).
+- For every **wrong token** $v \ne y_t$: gradient is $+p_\theta(v) > 0$, so gradient descent **decreases** $z_{t, v}$ in exact proportion to how much probability mass the model mistakenly placed on it.
+
+### 3.5 Common Pre-training Failure Modes & Remedies
+| Failure Mode | Symptom | Root Cause | Concrete Fix |
+| :--- | :--- | :--- | :--- |
+| **Loss Spikes / NaNs** | Loss jumps $2\times\text{–}10\times$ then diverges | High LR, unclipped gradients, or `fp16` overflow in attention | Enable `grad_clip = 1.0`, use `bf16`, lower $\beta_2$ to `0.95`, add QK-Norm |
+| **Padding Waste** | Low GPU utilization, slow convergence | Short documents padded to `max_seq_len` | Concatenate documents with `<|endoftext|>` and pack (`PackedPretrainDataset`) |
+| **Repetition Loops at Inference** | Model repeats phrases indefinitely | Greedy decoding on under-trained distribution | Use temperature $T \in [0.7, 1.0]$ + top-$p$ / top-$k$ sampling + repetition penalty |
+| **Overfitting Small Corpora** | Train loss $\to 0.1$, val loss rises | Too many epochs over duplicate text | Deduplicate corpus (MinHash LSH), increase weight decay, stop at val-loss minimum |
 
 ---
 

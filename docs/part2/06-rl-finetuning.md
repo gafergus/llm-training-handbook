@@ -47,9 +47,39 @@ $$b_i = \frac{1}{K - 1} \sum_{j \ne i} R(x, y_j), \qquad A_i^{\mathrm{RLOO}} = R
 
 Notice that because $y_1, \dots, y_K$ are conditionally independent given $x$, $b_i$ is strictly independent of $y_i$, making the RLOO gradient estimator **provably unbiased** with zero critic parameters!
 
+**Exact Unbiasedness Proof:**
+Because $y_i$ and $\{y_j\}_{j \ne i}$ are drawn independently from $\pi_\theta(\cdot \mid x)$, the baseline $b_i = \frac{1}{K-1}\sum_{j \ne i} R(x, y_j)$ factors out of the expectation over $y_i$:
+
+$$\mathbb{E}_{y_1, \dots, y_K}\bigl[b_i \, \nabla_\theta \log \pi_\theta(y_i \mid x)\bigr] = \mathbb{E}[b_i] \cdot \underbrace{\mathbb{E}_{y_i \sim \pi_\theta}\bigl[\nabla_\theta \log \pi_\theta(y_i \mid x)\bigr]}_{\sum_y \pi_\theta(y) \frac{\nabla \pi_\theta(y)}{\pi_\theta(y)} = \nabla_\theta \sum_y \pi_\theta(y) = \nabla_\theta(1) = 0} = 0.$$
+
+Contrast this with a naive batch mean $\bar{R} = \frac{1}{K}\sum_{j=1}^K R_j$: because $\bar{R}$ includes $R_i$, subtracting it shrinks the advantage by $(K-1)/K$. RLOO's exact leave-one-out subtraction avoids that shrinkage completely.
+
 With KL regularization to $\pi_{\mathrm{ref}}$, the RLOO loss is:
 
 $$\mathcal{L}_{\mathrm{RLOO}}(\theta) = -\frac{1}{K} \sum_{i=1}^K \mathrm{sg}\bigl(A_i^{\mathrm{RLOO}}\bigr) \frac{1}{|y_i|}\sum_{t=1}^{|y_i|} \log \pi_\theta(y_{i,t} \mid x, y_{i,<t}) + \beta \, D_{\mathrm{KL}}\bigl(\pi_\theta \,\|\, \pi_{\mathrm{ref}}\bigr).$$
+
+### 3.2 Step-by-Step RFT + RLOO Algorithm (`rl_finetuning.py`)
+```text
+Phase A — RFT / STaR Warm-Start:
+1. Sample K rollouts per prompt x from pi_theta; score each with deterministic verifier R(x, y).
+2. Keep only verified traces D+ = {(x, y) : R(x, y) >= threshold}.
+3. Run masked SFT on D+ to raise pass@1 before online RL.
+
+Phase B — Online RLOO:
+1. Freeze pi_ref <- pi_theta (post-RFT).
+2. For update = 1 .. total_updates:
+   a. For each prompt x, sample K >= 2 independent completions {y_1, ..., y_K} ~ pi_theta(. | x).
+   b. Score each rollout with verifier -> rewards R_1, ..., R_K.
+   c. Compute leave-one-out baselines b_i = (sum_j R_j - R_i) / (K - 1) and advantages A_i = R_i - b_i.
+      (If all R_i are identical, A_i = 0 -> zero gradient, automatically skipping trivial/impossible prompts.)
+   d. Compute length-normalized response log-probs and KL penalty against pi_ref.
+   e. Backprop L_RLOO (1 optimizer step per rollout batch — strictly on-policy!).
+```
+
+### 3.3 Failure Modes in Verifiable RL Fine-Tuning
+- **Zero-Signal / Cold-Start Sparsity:** If a base model has `pass@K = 0%` on hard math prompts, every rollout gets $R = 0$ and $A_i = 0$ (zero learning signal). **Fix:** Warm-start with RFT / STaR or curriculum-order prompts from easy to hard.
+- **Format vs. Outcome Reward Hacking:** If format reward $\lambda_{\mathrm{fmt}}$ is too large (e.g., `0.5`), the model can stop trying to solve the math and just emit `#### 0` quickly. **Fix:** Keep $\lambda_{\mathrm{fmt}} \le 0.1$ so solving the problem is always $10\times$ more rewarding than mere formatting.
+- **Single-Step Efficiency Limit:** Because RLOO has no importance-sampling clipping, each expensive rollout batch can only be used for **1** gradient step. GRPO (Chapter 7) adds PPO-style clipping so each rollout group supports multiple inner epochs.
 
 ---
 

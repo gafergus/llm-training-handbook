@@ -37,10 +37,33 @@ Unlike classic PPO—which adds $-\beta(\log \pi_\theta - \log \pi_{\mathrm{ref}
 
 $$\mathbb{D}_{\mathrm{KL}}^{k_3}\bigl(\pi_\theta \,\|\, \pi_{\mathrm{ref}}\bigr) = \frac{\pi_{\mathrm{ref}}(o_{i,t} \mid q, o_{i,<t})}{\pi_\theta(o_{i,t} \mid q, o_{i,<t})} - \log \frac{\pi_{\mathrm{ref}}(o_{i,t} \mid q, o_{i,<t})}{\pi_\theta(o_{i,t} \mid q, o_{i,<t})} - 1.$$
 
-**Why $k_3$?**
-1. **Guaranteed Non-Negative:** By $e^u - u - 1 \ge 0$ for all $u \in \mathbb{R}$, every single token estimate is $\ge 0$ (unlike the naive $\log \pi_\theta - \log \pi_{\mathrm{ref}}$, which can be negative on individual tokens).
-2. **Provably Unbiased:** $\mathbb{E}_{o \sim \pi_\theta}\!\left[\frac{\pi_{\mathrm{ref}}(o)}{\pi_\theta(o)} - \log \frac{\pi_{\mathrm{ref}}(o)}{\pi_\theta(o)} - 1\right] = 1 + D_{\mathrm{KL}}(\pi_\theta \| \pi_{\mathrm{ref}}) - 1 = D_{\mathrm{KL}}(\pi_\theta \| \pi_{\mathrm{ref}})$.
-3. **Lower Variance:** Dramatically lower variance than naive Monte Carlo KL estimates, stabilizing long-horizon RL training.
+**Why $k_3$? (Comparing Schulman's $k_1, k_2, k_3$ Estimators):**
+Let $r = \frac{\pi_{\mathrm{ref}}(o)}{\pi_\theta(o)}$ be the reverse probability ratio on a sampled token $o \sim \pi_\theta$:
+- **$k_1 = -\log r = \log \pi_\theta - \log \pi_{\mathrm{ref}}$:** Unbiased, **but can be negative** on individual tokens and has high variance.
+- **$k_2 = \frac{1}{2}(\log r)^2$:** Always $\ge 0$ and low variance, **but biased** for large divergences.
+- **$k_3 = (r - 1) - \log r$:**
+  1. **Guaranteed Non-Negative:** By $e^u - u - 1 \ge 0$ for all $u \in \mathbb{R}$ (with $u = \log r$), every single token estimate is $\ge 0$.
+  2. **Provably Unbiased:** $\mathbb{E}_{o \sim \pi_\theta}[r] = \sum_o \pi_\theta(o) \frac{\pi_{\mathrm{ref}}(o)}{\pi_\theta(o)} = \sum_o \pi_{\mathrm{ref}}(o) = 1$, so $\mathbb{E}[k_3] = 1 - 1 + \mathbb{E}[-\log r] = D_{\mathrm{KL}}(\pi_\theta \| \pi_{\mathrm{ref}})$.
+  3. **Lower Variance:** Because $(r - 1)$ is negatively correlated with $-\log r$, it acts as an optimal control variate, dramatically stabilizing long-horizon reasoning RL.
+
+### 2.4 Step-by-Step GRPO Algorithm (`train_grpo` in `grpo.py`)
+```text
+Algorithm: Group Relative Policy Optimization (GRPO)
+1. Freeze pi_ref <- pi_init.
+2. For update = 1 .. total_updates:
+   a. Snapshot pi_old <- pi_theta (no_grad).
+   b. GROUP ROLLOUT: For each prompt q in batch:
+      - Sample G completions {o_1, ..., o_G} ~ pi_old(. | q) with temperature T (e.g., 0.8-1.0).
+      - Cache old token log-probs log_pi_old(o_{i,t}) and ref token log-probs log_pi_ref(o_{i,t}).
+      - Score each completion with verifiable oracle -> {r_1, ..., r_G}.
+      - Compute group z-score advantage: A_i = (r_i - mean(r)) / (std(r) + 1e-8).
+   c. MULTI-EPOCH CLIPPED UPDATE (grpo_epochs = 2..4):
+      - Recompute current log_pi_theta(o_{i,t}) on the cached group.
+      - Importance ratio: rho_{i,t} = exp(log_pi_theta - log_pi_old).
+      - Surrogate: S_{i,t} = min(rho_{i,t} * A_i, clip(rho_{i,t}, 1-eps, 1+eps) * A_i).
+      - Schulman k3 KL: kl_{i,t} = exp(log_pi_ref - log_pi_theta) - (log_pi_ref - log_pi_theta) - 1.
+      - Minimize loss = -mean_i(mean_t(S_{i,t} - beta * kl_{i,t})).
+```
 
 ---
 
@@ -55,8 +78,12 @@ $$\mathbb{D}_{\mathrm{KL}}^{k_3}\bigl(\pi_\theta \,\|\, \pi_{\mathrm{ref}}\bigr)
 | **KL Regularization** | In token reward | Implicit in loss | Explicit in loss | Schulman $k_3$ in loss |
 | **Best Suited For** | Dense/general RM | Fast offline preferences | Simple critic-free RL | Reasoning & RLVR at scale |
 
-### Note on Recent Variants (Dr. GRPO & DAPO)
-Recent follow-up work (Liu et al., 2025, *Dr. GRPO*; Yu et al., 2025, *DAPO*) noted that dividing by $|o_i|$ and by $\mathrm{std}(r)$ can introduce subtle response-length bias (encouraging overly long incorrect traces) and difficulty-level weighting bias. Removing the std-normalization or normalizing by a fixed max token budget are straightforward one-line ablations inside `grpo_loss` in `src/llm_handbook/algorithms/grpo.py`.
+### 3.1 Practical Engineering & Modern GRPO Variants (Dr. GRPO & DAPO)
+When scaling GRPO in production, four subtleties matter most:
+1. **Response-Length Bias (`Dr. GRPO`, Liu et al., 2025):** Dividing by $|o_i|$ makes per-token penalties smaller on *longer* wrong answers, subtly incentivizing models to ramble when unsure. Dividing by a fixed `max_new_tokens` constant removes this bias.
+2. **Difficulty-Weighting Bias (`Dr. GRPO`):** Dividing by $\mathrm{std}(r)$ inflates gradients on very easy (`pass=95%`) or very hard (`pass=5%`) prompts where $\mathrm{std}(r)$ is tiny. Dropping the $\mathrm{std}(r)$ denominator gives cleaner unnormalized advantages $r_i - \mathrm{mean}(r)$.
+3. **Zero-Variance Groups & Clip-Higher (`DAPO`, Yu et al., 2025):** When all $G$ completions are right or all are wrong, $\hat{A}_i = 0$ wastes compute. DAPO dynamically resamples prompts until each batch has non-zero reward variance, and uses asymmetric clipping (`clip_low = 0.2, clip_high = 0.28`) so rare exploratory reasoning tokens can grow faster without entropy collapse.
+4. **Tuning Knob Cheat-Sheet:** Group size $G \in [4, 16]$ (larger $G$ = lower advantage variance); sampling temperature $T \in [0.8, 1.0]$ (too low causes identical groups $\to$ zero gradient); KL weight $\beta \in [0.01, 0.04]$ (often `0.0` in pure verifiable math RL if entropy stays healthy).
 
 ---
 

@@ -23,7 +23,16 @@ The combined distillation objective balances hard-label cross-entropy with soft 
 
 $$\mathcal{L}_{\mathrm{KD}}(\theta_S) = \alpha \, \mathcal{L}_{\mathrm{CE}}\bigl(y, z_S\bigr) + (1 - \alpha) \, \tau^2 \, D\!\left(p_T^{(\tau)},\; p_S^{(\tau)}\right).$$
 
-**Why multiply by $\tau^2$?** Because dividing logits by $\tau$ scales the gradient $\partial D / \partial z_S$ by $1/\tau^2$ in the high-temperature limit (Hinton et al., 2015). Multiplying by $\tau^2$ restores scale invariance so the relative weighting $\alpha$ remains meaningful across temperatures.
+**Why multiply by $\tau^2$? (Exact Gradient Proof):**
+Differentiating Forward KL with respect to student logit $z_{S,v}$ gives:
+
+$$\frac{\partial D_{\mathrm{KL}}(p_T^{(\tau)} \| p_S^{(\tau)})}{\partial z_{S,v}} = \frac{1}{\tau}\bigl(p_S^{(\tau)}(v) - p_T^{(\tau)}(v)\bigr).$$
+
+When $\tau$ is large relative to the logit magnitudes, Taylor-expanding $e^{z/\tau} \approx 1 + z/\tau$ (assuming zero-mean logits) yields $p_S^{(\tau)}(v) - p_T^{(\tau)}(v) \approx \frac{1}{|\mathcal{V}|\tau}(z_{S,v} - z_{T,v})$, so the raw gradient shrinks by **$1/\tau^2$**:
+
+$$\frac{\partial D_{\mathrm{KL}}}{\partial z_{S,v}} \approx \frac{1}{|\mathcal{V}|\tau^2}\bigl(z_{S,v} - z_{T,v}\bigr).$$
+
+Multiplying the KL term by $\tau^2$ cancels that $1/\tau^2$ shrinkage exactly, keeping the soft-target gradient on the same scale as the hard-label cross-entropy gradient regardless of $\tau \in [1.5, 4.0]$.
 
 ---
 
@@ -56,6 +65,18 @@ When teacher logits are unavailable (e.g., black-box API teachers or mismatched 
 3. Fine-tune the student $\pi_S$ via standard SFT on $(x, \hat{y})$.
 
 This exact paradigm powered DeepSeek-R1's distilled Qwen and Llama models (DeepSeek-AI, 2025), where 800k verified chain-of-thought trajectories from the 671B R1 teacher endowed 1.5B–70B dense students with strong mathematical reasoning.
+
+### 4.1 On-Policy Distillation (GKD) & Tokenizer Mismatch
+- **Exposure Bias in Offline KD:** Standard logit distillation evaluates $p_T$ and $p_S$ on fixed ground-truth prefixes $x_{<t}^*$. At inference time, however, the small student makes small mistakes and enters prefixes $y_{<t}$ it never saw during training. **Generalized Knowledge Distillation (GKD)** (Agarwal et al., 2024) fixes this by sampling rollouts **from the student** $y \sim \pi_S(\cdot \mid x)$ and then scoring those student-generated tokens with the teacher $\pi_T$ (using Reverse KL or JSD)—teaching the student how to *recover* from its own mistakes.
+- **What If Teacher and Student Have Different Tokenizers?** Token-level logit KL requires identical vocabularies ($|\mathcal{V}_T| = |\mathcal{V}_S|$). When tokenizers differ (e.g., distilling a Llama teacher into a Qwen student), use **SeqKD** (text-level transfer, completely tokenizer-agnostic) or optimal-transport logit alignment (ULD / MinED).
+
+### 4.2 Choosing the Right Distillation Method
+| Scenario | Recommended Method | Why |
+| :--- | :--- | :--- |
+| Same tokenizer, white-box teacher, small student | **Reverse KL** or **JSD ($\beta=0.5$)** | Prevents capacity blur and hallucinations; concentrates student mass on teacher's best modes |
+| Same tokenizer, student suffers mid-generation drift | **On-Policy GKD** (student rollouts + teacher KL) | Directly eliminates train/inference exposure bias |
+| Black-box API teacher or different tokenizers | **SeqKD + Verifier Filtering** | Only requires text completions from teacher; scales cleanly to reasoning traces |
+| Teacher & student similar size, full coverage needed | **Forward KL** ($\tau \in [1.5, 2.0]$) | Transfers full calibrated uncertainty across synonyms |
 
 ---
 

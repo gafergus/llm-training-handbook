@@ -21,6 +21,17 @@ $$h = W_0 x + \Delta W x = W_0 x + \frac{\alpha}{r} B A x, \qquad A \in \mathbb{
   - **QLoRA** (Dettmers et al., 2023): Quantizes frozen $W_0$ to 4-bit NormalFloat (NF4) with double quantization while training bf16 LoRA adapters.
   - **DoRA** (Liu et al., 2024): Decomposes $W$ into magnitude $m \in \mathbb{R}^{d_{\mathrm{out}}}$ and directional component $(W_0 + BA) / \|W_0 + BA\|_c$, closing the gap with full fine-tuning.
 
+### 1.2 Which Layers to Target & Memory Math (7B Model)
+Early LoRA papers adapted only `q_proj` and `v_proj`. Subsequent ablations (QLoRA; Biderman et al., 2024, *LoRA Learns Less and Forgets Less*) established that targeting **all linear projections**—attention (`q_proj, k_proj, v_proj, o_proj`) **and** SwiGLU MLP (`gate_proj, up_proj, down_proj`)—matches full fine-tuning much more closely than increasing rank $r$ on attention alone.
+
+| Method (7B Model) | Base Weights | Optimizer States (AdamW) | Gradients | Approx. VRAM (excl. activations) |
+| :--- | :---: | :---: | :---: | :---: |
+| **Full Fine-Tuning (bf16 + fp32 master)** | 14 GB + 28 GB | 56 GB (`m`, `v`) | 14 GB | **~112 GB** |
+| **LoRA ($r=16$, all linear layers, bf16)** | 14 GB (frozen) | ~0.32 GB | ~0.08 GB | **~14.5 GB** |
+| **QLoRA (NF4 base + bf16 LoRA $r=16$)** | ~4.2 GB (frozen) | ~0.32 GB | ~0.08 GB | **~5.0 GB** |
+
+- **Practical Hyperparameters:** Start with $r \in \{8, 16, 32\}$, $\alpha = 2r$, dropout `0.05`, and a learning rate **$5\times\text{–}10\times$ higher** than full fine-tuning (e.g., `1e-4` to `3e-4` for LoRA SFT; `5e-6` to `5e-5` for LoRA DPO).
+
 ---
 
 ## 2. Direct Preference Optimization (DPO)
@@ -55,9 +66,34 @@ $$\nabla_\theta \mathcal{L}_{\mathrm{DPO}}(\theta) = -\beta \, \mathbb{E}_{(x, y
 
 where $\hat{r}_\theta(x, y) = \beta \log \frac{\pi_\theta(y \mid x)}{\pi_{\mathrm{ref}}(y \mid x)}$ is the **implicit reward**. DPO increases the likelihood of $y_w$ and decreases the likelihood of $y_l$, weighted dynamically by how badly the implicit reward currently misranks the pair.
 
-### 2.3 Practical Trade-offs: DPO vs. Online RLHF
+### 2.3 Step-by-Step DPO Algorithm (`train_dpo` in `peft_lora.py`)
+```text
+Algorithm: Offline Direct Preference Optimization (DPO) with LoRA
+1. Freeze reference policy pi_ref <- pi_sft (or disable LoRA adapters on the same base model!).
+2. Attach trainable LoRA adapters to pi_theta (B = 0 so pi_theta == pi_ref at step 0).
+3. For each mini-batch of preference triples {(x, y_w, y_l)}:
+   a. Mask prompt tokens (-100) so sequence log-probs sum ONLY over response tokens:
+        log_pi_w  = sum_{t in y_w} log pi_theta(y_{w,t} | x, y_{w,<t})
+        log_pi_l  = sum_{t in y_l} log pi_theta(y_{l,t} | x, y_{l,<t})
+   b. Compute frozen reference log-probs (no_grad):
+        log_ref_w = sum_{t in y_w} log pi_ref(y_{w,t} | x, y_{w,<t})
+        log_ref_l = sum_{t in y_l} log pi_ref(y_{l,t} | x, y_{l,<t})
+   c. Compute implicit reward margin:
+        logits = beta * ((log_pi_w - log_ref_w) - (log_pi_l - log_ref_l))
+   d. DPO loss: L_DPO = -mean(logsigmoid(logits))
+   e. Backprop through LoRA adapters only; AdamW step.
+4. Call merge_weights() to fold delta_W into W_0 for zero-overhead serving.
+```
+> **Memory Trick:** When using LoRA, you do **not** even need a second copy of the base model in VRAM for $\pi_{\mathrm{ref}}$—simply toggle the LoRA adapters off (`disable_adapter()`) under `torch.no_grad()` to evaluate $\pi_{\mathrm{ref}}$!
+
+### 2.4 Practical Trade-offs, Likelihood Displacement & Modern Variants
 - **Strengths:** Simple supervised-style training, stable convergence, low memory (no Critic or RM), pairs seamlessly with LoRA.
-- **Limitations:** Strictly *off-policy*—can overfit to static preference datasets and suffer from likelihood displacement (where both $\log \pi(y_w)$ and $\log \pi(y_l)$ decrease while their gap widens). Online/iterative DPO and verifiable RL (Chapters 6–7) mitigate this.
+- **Key Failure Mode — Likelihood Displacement:** DPO only constrains the *difference* $\log \pi_\theta(y_w) - \log \pi_\theta(y_l)$. In practice, when $y_w$ and $y_l$ share many tokens, DPO can drive **both** $\log \pi_\theta(y_w)$ and $\log \pi_\theta(y_l)$ downward while widening their gap—causing probability mass to leak onto out-of-distribution garbage tokens!
+- **Remedies & Variants:**
+  - **DPO + NLL Anchor (`RPO`):** Add a small SFT cross-entropy term $+\lambda_{\mathrm{nll}} \mathcal{L}_{\mathrm{SFT}}(y_w)$ (e.g., $\lambda_{\mathrm{nll}} = 0.1$) to keep $\log \pi_\theta(y_w)$ anchored high.
+  - **IPO** (Azar et al., 2023): Replaces $-\log \sigma(\Delta)$ with squared hinge $(\Delta - \frac{1}{2\beta})^2$ to stop overfitting when preference labels are deterministic.
+  - **SimPO** (Meng et al., 2024): Uses length-normalized average log-prob $\frac{1}{|y|}\log \pi_\theta(y|x)$ with a target margin $\gamma$, eliminating $\pi_{\mathrm{ref}}$ altogether.
+  - **Iterative / Online DPO:** Periodically sample fresh $(y_1, y_2) \sim \pi_\theta$, label them with a verifier/judge, and re-run DPO to eliminate off-policy drift.
 
 ---
 

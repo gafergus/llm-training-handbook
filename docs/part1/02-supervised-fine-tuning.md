@@ -42,10 +42,33 @@ Zhou et al. (2023, *LIMA: Less Is More for Alignment*) demonstrated that fine-tu
 
 > *Almost all factual knowledge and reasoning primitives are acquired during pre-training; SFT primarily teaches the model which sub-distribution of formats, styles, and interaction protocols to activate.*
 
-### Key Failure Modes of SFT
-- **Catastrophic Forgetting:** Excessive learning rates or too many epochs (>3–5 epochs on small datasets) erode pre-trained world knowledge and calibration. Standard practice uses $\eta_{\mathrm{SFT}} \approx 0.1\text{–}0.3 \times \eta_{\mathrm{PT}}$ and low weight decay ($\lambda \approx 0.01$).
-- **Hallucination Amplification:** When SFT targets contain facts absent from pre-training, maximum likelihood forces the model to confidently emit unsupported claims (Gekhman et al., 2024).
-- **Exposure Bias:** During SFT, the model always conditions on *ground-truth* prefix tokens $y_{<t}^*$ (teacher forcing), never on its own sampled errors. Online RL (Chapters 3, 6, 7) directly addresses this distribution mismatch.
+### Key Failure Modes of SFT & How to Diagnose Them
+| Failure Mode | What You Observe | Why It Happens | Engineering Fix |
+| :--- | :--- | :--- | :--- |
+| **Catastrophic Forgetting** | Model follows format well but loses math/coding/world knowledge | $\eta_{\mathrm{SFT}}$ too high or too many epochs (>3–5) overwrite pre-trained features | Use $\eta_{\mathrm{SFT}} \approx 0.1\text{–}0.3 \times \eta_{\mathrm{PT}}$, low weight decay ($\lambda = 0.01$), mix 5–10% pre-training replay data |
+| **Prompt Degeneracy** | Model answers, then generates fake `### Instruction:` follow-ups | Prompt tokens were not masked, or `<|endoftext|>` was omitted from labels | Verify `labels[:prompt_len] == -100` AND `labels[-1] == eos_token_id` |
+| **Hallucination Amplification** | Confident, fluent fabrication on unfamiliar entities | SFT targets contain facts absent from pre-training; MLE forces high confidence (Gekhman et al., 2024) | Filter SFT data for knowledge grounded in pre-training or teach explicit `"I don't know"` refusals |
+| **Exposure Bias** | First sentence is great, later sentences drift off-topic | Teacher forcing always conditions on gold prefix $y_{<t}^*$, never on the model's own sampled errors | Move to online RL (Chapters 3, 6, 7) where the model rolls out its own trajectories |
+| **Length Bias / Over-verbosity** | Unnecessarily long, padded answers | Averaging loss per token weights 500-token examples $25\times$ more than 20-token examples | Normalize loss per-example or pack balanced length buckets |
+
+### 3.1 Step-by-Step SFT Algorithm (`train_sft` in `sft.py`)
+```text
+Algorithm: Supervised Fine-Tuning with Assistant-Only Masking
+1. Initialize policy theta <- theta_pretrained (from Stage 1 checkpoint)
+2. For each mini-batch of (instruction, response) pairs:
+   a. Format each pair with deterministic template:
+        prompt = "### Instruction:\n{instruction}\n\n### Response:\n"
+        full   = encode(prompt) + encode(response) + [EOS]
+   b. Construct labels = [-100] * len(encode(prompt)) + encode(response) + [EOS]
+   c. Pad sequences in batch to max_len (pad input_ids with PAD, pad labels with -100)
+   d. Forward pass: logits = model(input_ids[:, :-1])
+   e. Masked CE loss: L = cross_entropy(logits, labels[:, 1:], ignore_index=-100)
+   f. Backprop L, clip global grad norm <= 1.0, AdamW step with cosine decay
+3. Evaluate validation loss ONLY on unmasked assistant tokens; save best checkpoint.
+```
+
+### 3.2 Multi-Turn Conversation Masking
+In multi-turn chat (`User 1 -> Assistant 1 -> User 2 -> Assistant 2`), masking extends cleanly: **all** system and user turns receive `-100`, while **every** assistant turn (including its turn-ending EOS/EOT token) receives real token IDs. This teaches the model both *when to speak* and *when to stop* across arbitrarily long dialogues.
 
 ---
 

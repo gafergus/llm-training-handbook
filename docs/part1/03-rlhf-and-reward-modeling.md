@@ -60,13 +60,54 @@ $$\mathcal{L}_{\mathrm{PPO}}(\theta, \psi) = \mathcal{L}_{\mathrm{CLIP}}(\theta)
 
 ---
 
-## 4. Reward Hacking & Goodhart's Law
+## 4. The Four-Model Architecture, Algorithm & Reward Hacking
 
-Because $r_\phi$ is an imperfect proxy trained on finite human labels, unconstrained optimization ($\beta \to 0$) causes **reward overoptimization**: proxy reward $r_\phi$ increases monotonically while true gold reward rises and then collapses (Gao et al., 2023, modeled empirically as $R_{\mathrm{gold}}(d) = d(\alpha - \beta \log d)$ where $d = \sqrt{D_{\mathrm{KL}}(\pi_\theta \| \pi_{\mathrm{ref}})}$).
+### 4.1 Why Classic RLHF Needs Four Models in Memory
+Understanding the memory footprint explains why PPO-RLHF is complex—and why DPO (Ch. 4), RLOO (Ch. 6), and GRPO (Ch. 7) were invented:
+
+| Model | Initialized From | Trainable? | Role During Each PPO Update |
+| :--- | :--- | :---: | :--- |
+| **1. Policy / Actor ($\pi_\theta$)** | $\pi_{\mathrm{SFT}}$ | **Yes** | Generates rollouts $y \sim \pi_{\theta_{\mathrm{old}}}(\cdot \mid x)$ and receives clipped policy gradients |
+| **2. Critic / Value ($V_\psi$)** | $\pi_{\mathrm{SFT}}$ or $r_\phi$ | **Yes** | Predicts expected future return $V_\psi(s_t)$ at every token $t$ to compute GAE advantages $\hat{A}_t$ |
+| **3. Reference Policy ($\pi_{\mathrm{ref}}$)** | $\pi_{\mathrm{SFT}}$ | Frozen | Provides baseline log-probs $\log \pi_{\mathrm{ref}}(y_t \mid s_t)$ for the per-token KL penalty |
+| **4. Reward Model ($r_\phi$)** | Trained in Stage 3A | Frozen | Scores the completed response $r_\phi(x, y)$ once at the terminal token $T$ |
+
+### 4.2 End-to-End PPO-RLHF Loop (`train_ppo_rlhf` in `rlhf.py`)
+```text
+Algorithm: Online PPO-Clip RLHF
+1. Freeze pi_ref <- pi_sft and r_phi (from Stage 3A).
+2. Initialize Actor pi_theta <- pi_sft and Critic V_psi (value head on backbone).
+3. For update = 1 .. total_updates:
+   a. ROLLOUT (no_grad):
+      - Sample prompt batch {x_i} and generate completions y_i ~ pi_theta_old(. | x_i).
+      - Record old log-probs log_pi_old(y_{i,t}), ref log-probs log_pi_ref(y_{i,t}),
+        critic values V_old(s_{i,t}), and terminal reward r_phi(x_i, y_i).
+   b. REWARD SHAPING & GAE:
+      - At each token t: R_t = -beta * (log_pi_old - log_pi_ref) + (r_phi if t == T else 0).
+      - Backward pass from t = T down to 1:
+          delta_t = R_t + gamma * V_{t+1} - V_t
+          A_t     = delta_t + (gamma * lambda) * A_{t+1}
+      - Whitening: normalize A_t across the rollout batch to mean 0, std 1.
+      - Value target: R_hat_t = A_t + V_old(s_t).
+   c. INNER PPO EPOCHS (e.g., 2-4 epochs over the same rollout batch):
+      - Recompute current log_pi_theta(y_t) and V_psi(s_t).
+      - Importance ratio: rho_t = exp(log_pi_theta - log_pi_old).
+      - Clipped actor loss: L_clip = -mean(min(rho_t * A_t, clip(rho_t, 1-eps, 1+eps) * A_t)).
+      - Critic MSE loss:    L_val  = 0.5 * mean((V_psi(s_t) - R_hat_t)^2).
+      - Step optimizer on L_clip + c_v * L_val - c_e * entropy.
+```
+
+### 4.3 Intuition: What GAE($\lambda$) and Advantage Whitening Actually Do
+- **Why $\gamma = 1.0,\; \lambda = 0.95$:** Because the reward $r_\phi(x, y)$ only arrives at the final token $T$, setting $\gamma = 1.0$ ensures early tokens don't get exponentially discounted away. $\lambda \in [0.9, 0.95]$ smoothly blends low-variance 1-step TD estimates ($\lambda = 0$) with unbiased Monte Carlo returns ($\lambda = 1$).
+- **Why Advantage Whitening Matters:** Without normalizing $\hat{A}_t$ to zero mean and unit variance, a Reward Model whose outputs happen to sit around $+5.0$ would give *every* token a positive advantage, reinforcing mediocre responses just as strongly as great ones.
+- **Why Clipping Allows Multiple Epochs:** In vanilla REINFORCE, you can only take **1** gradient step per rollout batch before $\pi_\theta$ drifts off-policy. The importance ratio $\rho_t = \pi_\theta / \pi_{\theta_{\mathrm{old}}}$ plus clipping to $[1-\epsilon, 1+\epsilon]$ lets PPO safely reuse expensive rollouts for 2–4 gradient steps.
+
+### 4.4 Reward Hacking & Goodhart's Law
+Because $r_\phi$ is an imperfect proxy trained on finite human labels, unconstrained optimization ($\beta \to 0$) causes **reward overoptimization**: proxy reward $r_\phi$ increases monotonically while true gold reward rises and then collapses (Gao et al., 2023, modeled empirically as $R_{\mathrm{gold}}(d) = d(\alpha - \beta \log d)$ where $d = \sqrt{D_{\mathrm{KL}}(\pi_\theta \| \pi_{\mathrm{ref}})}$). Common real-world reward hacks include **sycophancy** (agreeing with user misconceptions), **verbosity inflation** (longer answers score higher on naive RMs), and **formatting exploits** (excessive markdown bullets).
 
 Practitioners mitigate reward hacking via:
-1. Tuning the KL penalty $\beta$ (or adaptive KL targeting a fixed $\mathrm{KL}_{\mathrm{target}}$).
-2. Ensembling multiple reward models or adding length penalties.
+1. Tuning the KL penalty $\beta$ (typically `0.02–0.10`, or adaptive KL targeting a fixed $\mathrm{KL}_{\mathrm{target}}$).
+2. Ensembling multiple reward models or adding explicit length-normalization penalties.
 3. Moving to **verifiable rewards** (RLVR / GRPO, Chapters 6–7) wherever objective correctness can be programmatically checked.
 
 ---
